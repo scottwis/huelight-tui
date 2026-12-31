@@ -36,9 +36,9 @@ type daemon struct {
 	exe     exeStamp
 
 	// Commands waiting for a reading of the room, in order. A knob's
-	// "brightness +5" or "toggle" acts on the room as it is, so against a
-	// room never read, or one nobody has had open for a while, it waits
-	// for a fresh reading (or the read to fail) and then runs; whatever
+	// "brightness +5" acts on the room as it is, so against a room never
+	// read, or one nobody has had open for a while, a command waits for
+	// a fresh reading (or the read to fail) and then runs; whatever
 	// arrives behind it waits too, so order holds.
 	waiting    []clientMsg
 	lastRead   time.Time     // when the shown room was last read
@@ -243,31 +243,20 @@ func (d *daemon) onCommand(c *client, cmd Command) {
 }
 
 // mustWait reports whether a command needs a reading of the room first,
-// starting one if so: the room has never been read, or the command acts
-// on the room's current state and nobody has had it open to keep the
-// reading fresh.
+// starting one if so: the room has never been read, or nobody has had it
+// open to keep the reading fresh. Most commands act on what the room
+// shows (a step, a toggle, a preset that is a no-op when already
+// showing, a store of the current colour), so none is exempt.
 func (d *daemon) mustWait(cmd Command) bool {
 	if d.eng.bridge == nil {
 		return false
 	}
 	stale := !d.anyOpen() && time.Since(d.lastRead) > d.staleAfter
-	if !d.eng.placeholder && !(stale && dependsOnState(cmd)) {
+	if !d.eng.placeholder && !stale {
 		return false
 	}
 	d.eng.readCmd(true)
 	return d.eng.readInFlight
-}
-
-// dependsOnState lists the commands whose effect is relative to what the
-// room shows now.
-func dependsOnState(cmd Command) bool {
-	switch cmd.Cmd {
-	case cmdToggle, cmdNudge, cmdGet:
-		return true
-	case cmdBrightness:
-		return cmd.Delta != 0
-	}
-	return false
 }
 
 func (d *daemon) anyOpen() bool {
