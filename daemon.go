@@ -33,6 +33,28 @@ type daemon struct {
 	clients map[*client]bool
 	last    []byte // the state last broadcast
 	exe     exeStamp
+
+	// Commands that arrived before the room was read, in order. A knob's
+	// "brightness +5" against a room never read would start from the
+	// engine's made-up default; they wait for the first reading, or for
+	// the read to fail, and then run as if they had just arrived.
+	waiting []clientMsg
+	holder  *client // the picker inside a begin/end bracket, whose going ends it
+
+	readFn  readFunc  // the bridge's Read, or a test's
+	roomsFn roomsFunc // the bridge's Rooms, or a test's
+}
+
+type (
+	readFunc  func(b *Bridge, ctx context.Context, room string, full bool) (RoomState, error)
+	roomsFunc func(b *Bridge, ctx context.Context) ([]string, error)
+)
+
+func newDaemon() *daemon {
+	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms}
+	d.exe = stampExe()
+	d.snd = newSender((*Bridge).Set, func(msg any) { d.events <- msg })
+	return d
 }
 
 type client struct {
@@ -58,18 +80,17 @@ func serve() error {
 		return err
 	}
 	defer ln.Close()
-	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}}
-	d.exe = stampExe()
-	d.snd = newSender((*Bridge).Set, func(msg any) { d.events <- msg })
+	d := newDaemon()
 	go d.snd.run()
 	d.eng = newEngine(d, statePath())
+	d.eng.refresh() // read the room before the first command needs it
 	go d.accept(ln)
 	d.run(activated)
 	return nil
 }
 
 // listen takes the socket from systemd (LISTEN_FDS=1, fd 3) or binds the
-// path itself.
+// path itself, refusing to take it from a daemon that is still answering.
 func listen() (ln net.Listener, activated bool, err error) {
 	if os.Getenv("LISTEN_PID") == strconv.Itoa(os.Getpid()) && os.Getenv("LISTEN_FDS") == "1" {
 		f := os.NewFile(3, "socket")
@@ -78,7 +99,11 @@ func listen() (ln net.Listener, activated bool, err error) {
 		return ln, true, err
 	}
 	path := socketPath()
-	os.Remove(path)
+	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		c.Close()
+		return nil, false, fmt.Errorf("a huelight daemon is already listening on %s", path)
+	}
+	os.Remove(path) // left by a daemon that did not get to clean up
 	ln, err = net.Listen("unix", path)
 	return ln, false, err
 }
@@ -143,12 +168,10 @@ func (d *daemon) run(activated bool) {
 			case clientMsg:
 				d.onCommand(ev.c, ev.cmd)
 			case clientGone:
-				if d.clients[ev.c] {
-					delete(d.clients, ev.c)
-					close(ev.c.out)
-				}
+				d.onGone(ev.c)
 			default:
 				d.eng.handle(ev)
+				d.release()
 			}
 		case <-poll.C:
 			polls++
@@ -189,12 +212,58 @@ func (d *daemon) run(activated bool) {
 	}
 }
 
-// onCommand applies a picker's command. open and get are answered with the
-// state whether or not it changed.
+// onCommand applies a picker's command. open is answered with the state
+// whether or not it changed; everything else waits while the room's first
+// reading is out, so that it acts on the room as it is.
 func (d *daemon) onCommand(c *client, cmd Command) {
 	if !d.clients[c] {
 		d.clients[c] = true
 	}
+	switch cmd.Cmd {
+	case cmdOpen, cmdClose:
+	default:
+		if len(d.waiting) > 0 || d.unread() {
+			d.waiting = append(d.waiting, clientMsg{c: c, cmd: cmd})
+			d.eng.readCmd(true) // in case nothing is asking
+			return
+		}
+	}
+	d.do(c, cmd)
+}
+
+// unread reports whether the room has a bridge but no reading yet.
+func (d *daemon) unread() bool { return d.eng.bridge != nil && d.eng.placeholder }
+
+// release runs the commands that waited for the room's reading, once it is
+// in or has failed. A failed read leaves them to act on what is known.
+func (d *daemon) release() {
+	if len(d.waiting) == 0 || (d.unread() && d.eng.readInFlight) {
+		return
+	}
+	ws := d.waiting
+	d.waiting = nil
+	for _, w := range ws {
+		if d.clients[w.c] {
+			d.do(w.c, w.cmd)
+		}
+	}
+}
+
+// onGone forgets a picker, and ends the drag it was inside.
+func (d *daemon) onGone(c *client) {
+	if !d.clients[c] {
+		return
+	}
+	delete(d.clients, c)
+	close(c.out)
+	if d.holder == c {
+		d.holder = nil
+		d.eng.apply(Command{Cmd: cmdEnd})
+	}
+}
+
+// do applies one command now.
+func (d *daemon) do(c *client, cmd Command) {
 	switch cmd.Cmd {
 	case cmdOpen:
 		wasOpen := false
@@ -211,6 +280,12 @@ func (d *daemon) onCommand(c *client, cmd Command) {
 	case cmdGet:
 		c.send(encode(d.eng.state()))
 	default:
+		switch cmd.Cmd {
+		case cmdBegin:
+			d.holder = c
+		case cmdEnd:
+			d.holder = nil
+		}
 		if err := d.eng.apply(cmd); err != nil {
 			c.send(encode(map[string]string{"error": err.Error()}))
 		}
@@ -239,7 +314,7 @@ func (d *daemon) read(room string, full bool, gen int) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
 		defer cancel()
-		st, err := bridge.Read(ctx, room, full)
+		st, err := d.readFn(bridge, ctx, room, full)
 		d.events <- readMsg{room: room, gen: gen, started: started, st: st, err: err, full: full}
 	}()
 }
@@ -249,7 +324,7 @@ func (d *daemon) rooms() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
 		defer cancel()
-		names, err := bridge.Rooms(ctx)
+		names, err := d.roomsFn(bridge, ctx)
 		d.events <- roomsMsg{names: names, err: err}
 	}()
 }

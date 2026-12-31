@@ -130,21 +130,23 @@ func (m *Model) setBrightness(v int) {
 
 func (m *Model) setPower(on bool) { m.send(Command{Cmd: cmdPower, On: on}) }
 
-// nudge moves the slider under the cursor by one step, ten with big.
+// nudge moves the slider under the cursor by one step, ten with big. It
+// is sent as a step, not a value, so presses that land before the daemon
+// has answered the last one still add up.
 func (m *Model) nudge(dx int, big bool) {
-	step := 1.0
+	step := float64(dx)
 	if big {
-		step = 10
+		step *= 10
 	}
 	switch m.cursorIndex {
 	case 0:
-		m.setHsl(m.st.Hue+float64(dx)*step, m.st.Sat, m.st.Light)
+		m.send(Command{Cmd: cmdNudge, Field: fieldHue, Delta: step})
 	case 1:
-		m.setHsl(m.st.Hue, m.st.Sat+float64(dx)*step/100, m.st.Light)
+		m.send(Command{Cmd: cmdNudge, Field: fieldSat, Delta: step / 100})
 	case 2:
-		m.setHsl(m.st.Hue, m.st.Sat, m.st.Light+float64(dx)*step/100)
+		m.send(Command{Cmd: cmdNudge, Field: fieldLight, Delta: step / 100})
 	default:
-		m.setBrightness(m.st.Brightness + dx*int(step))
+		m.send(Command{Cmd: cmdNudge, Field: fieldBrightness, Delta: step})
 	}
 }
 

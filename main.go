@@ -64,8 +64,9 @@ const usage = `usage: huelight [-room <name>] [-setup]   the terminal picker
        huelight ctl <command> [args]       one command to the daemon; prints the state
        huelight -version
 
-ctl commands: get, hsl <h> <s> <l>, brightness <1-100>|+<n>|-<n>, power on|off,
-  toggle, preset|store|clear <slot>, move <from> <to>, key <slot> [<key>],
+ctl commands: get, hsl <h> <s> <l>, brightness <1-100>|+<n>|-<n>,
+  nudge hue|sat|light|brightness <delta>, power on|off, toggle,
+  preset|store|clear <slot>, move <from> <to>, key <slot> [<key>],
   undo, redo, room <name>, begin, end, reconnect
 `
 
@@ -96,11 +97,13 @@ func main() {
 	}
 	bg := terminalBackground()
 	m := newModel(*room, bg, *setup)
-	// The connection reports through the program; p exists only after the
-	// model does, so it is bound late.
+	// The connection reports through the program, which exists only after
+	// the model does: its goroutine waits for ready before the first Send.
 	var p *tea.Program
-	m.link = dial(socketPath(), func(msg tea.Msg) { p.Send(msg) })
+	ready := make(chan struct{})
+	m.link = dial(socketPath(), func(msg tea.Msg) { <-ready; p.Send(msg) })
 	p = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
+	close(ready)
 	_, err := p.Run()
 	os.Stdout.WriteString(pointerSeq("")) // give the terminal its pointer back
 	if err != nil {

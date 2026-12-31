@@ -10,9 +10,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// startDaemonForTest runs a daemon without a bridge on a socket in a
-// temporary directory and returns the socket path.
-func startDaemonForTest(t *testing.T) string {
+// startDaemonForTest runs a daemon on a socket in a temporary directory
+// and returns the socket path. With a fake bridge, reads answer from it
+// after a moment and sends succeed; without, the daemon runs unpaired.
+func startDaemonForTest(t *testing.T, fake *fakeBridge) string {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
@@ -22,18 +23,115 @@ func startDaemonForTest(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}}
+	d := newDaemon()
 	d.snd = newSender(func(*Bridge, context.Context, string, SetOpts) error { return nil }, func(msg any) { d.events <- msg })
+	d.snd.spacing, d.snd.retryDelay = 0, 0
+	if fake != nil {
+		d.readFn = fake.read
+		d.roomsFn = func(*Bridge, context.Context) ([]string, error) { return []string{"Basement", "Kitchen"}, nil }
+	}
 	go d.snd.run()
 	d.eng = newEngine(d, filepath.Join(dir, "presets.json"))
+	if fake != nil {
+		d.eng.bridge = &Bridge{}
+		d.eng.placeholder = true
+		d.eng.refresh()
+	}
 	go d.accept(ln)
 	go d.run(false)
 	t.Cleanup(func() { ln.Close() })
 	return path
 }
 
+// fakeBridge answers reads with a fixed room after a delay.
+type fakeBridge struct {
+	st    RoomState
+	delay time.Duration
+}
+
+func (f *fakeBridge) read(*Bridge, context.Context, string, bool) (RoomState, error) {
+	time.Sleep(f.delay)
+	return f.st, nil
+}
+
+func TestCommandsWaitForTheFirstReading(t *testing.T) {
+	// A knob's step arrives before the room has been read: it must act on
+	// the room as it is, not on the engine's starting default.
+	path := startDaemonForTest(t, &fakeBridge{st: RoomState{On: true, Brightness: 40}, delay: 300 * time.Millisecond})
+	st, err := control(path, Command{Cmd: cmdBrightness, Delta: 5})
+	if err != nil || st.Brightness != 45 {
+		t.Fatalf("brightness +5 before the first reading: %v %+v", err, st.Brightness)
+	}
+	if len(st.Rooms) != 2 {
+		t.Fatalf("rooms not listed: %v", st.Rooms)
+	}
+}
+
+func TestADepartingDragIsEnded(t *testing.T) {
+	path := startDaemonForTest(t, nil)
+	a, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Write(encode(Command{Cmd: cmdBegin}))
+	a.Write(encode(Command{Cmd: cmdBrightness, Brightness: 10}))
+	time.Sleep(200 * time.Millisecond)
+	if st, _ := control(path, Command{Cmd: cmdGet}); st.Brightness != 10 || st.CanUndo {
+		t.Fatalf("inside the drag: brightness=%d canUndo=%v", st.Brightness, st.CanUndo)
+	}
+	a.Close() // the picker quit mid-drag
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, _ := control(path, Command{Cmd: cmdGet})
+		if st.CanUndo {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the drag's undo step never closed after its picker left")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Edits from another picker close their steps again.
+	st, _ := control(path, Command{Cmd: cmdBrightness, Brightness: 20})
+	time.Sleep(settleAfterNudge + 200*time.Millisecond)
+	st, _ = control(path, Command{Cmd: cmdUndo})
+	if st.Brightness != 10 {
+		t.Fatalf("undo after the departed drag: brightness=%d", st.Brightness)
+	}
+}
+
+func TestListenRefusesALiveSocket(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("LISTEN_PID", "")
+	ln, err := net.Listen("unix", socketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	if _, _, err := listen(); err == nil {
+		t.Fatal("a second daemon took over a live socket")
+	}
+	// A stale socket file, with nobody behind it, is replaced.
+	ln.Close()
+	ln2, _, err := listen()
+	if err != nil {
+		t.Fatalf("stale socket not replaced: %v", err)
+	}
+	ln2.Close()
+}
+
 func TestDaemonOverTheSocket(t *testing.T) {
-	path := startDaemonForTest(t)
+	path := startDaemonForTest(t, nil)
 
 	// ctl: one command, the state after it.
 	st, err := control(path, Command{Cmd: cmdBrightness, Brightness: 40})

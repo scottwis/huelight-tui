@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"time"
@@ -171,11 +172,12 @@ const (
 // the lights, and a picker offers to pair.
 func newEngine(h host, statePath string) *engine {
 	e := &engine{
-		h:         h,
-		statePath: statePath,
-		observed:  lights{hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true},
-		selHint:   -1,
-		wantFull:  true,
+		h:           h,
+		statePath:   statePath,
+		observed:    lights{hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true},
+		selHint:     -1,
+		wantFull:    true,
+		placeholder: true, // made up, until the room is read
 	}
 	e.show()
 	st, err := loadStateFile(e.statePath)
@@ -222,6 +224,9 @@ func (e *engine) connect() {
 	default:
 		e.bridge = b
 		e.unreachable = false
+	}
+	if e.bridge == nil {
+		e.placeholder = false // nothing will read the room; what shows is what there is
 	}
 }
 
@@ -372,6 +377,24 @@ func (e *engine) setBrightness(v int) {
 
 // setPower turns the lights on or off. Colour and brightness edits stay
 // in want while off: they are shown, and sent with the next On.
+// nudge moves one field of the shown colour by a step: hue in degrees,
+// the others in their 0-1 or 1-100 units.
+func (e *engine) nudge(field string, delta float64) error {
+	switch field {
+	case fieldHue:
+		e.setHsl(e.hue+delta, e.sat, e.light)
+	case fieldSat:
+		e.setHsl(e.hue, e.sat+delta, e.light)
+	case fieldLight:
+		e.setHsl(e.hue, e.sat, e.light+delta)
+	case fieldBrightness:
+		e.setBrightness(e.brightness + int(delta))
+	default:
+		return fmt.Errorf("unknown field %q", field)
+	}
+	return nil
+}
+
 func (e *engine) setPower(on bool) {
 	e.want.power, e.want.on = true, on
 	e.edited()
@@ -760,6 +783,7 @@ func (e *engine) push() {
 		// No bridge: the edit is its own confirmation.
 		e.observed = e.want.over(e.observed)
 		e.want = partial{}
+		e.placeholder = false
 		e.show()
 		return
 	}

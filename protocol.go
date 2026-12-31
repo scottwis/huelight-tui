@@ -30,7 +30,8 @@ type Command struct {
 	S          float64 `json:"s,omitempty"`          // hsl
 	L          float64 `json:"l,omitempty"`          // hsl
 	Brightness int     `json:"brightness,omitempty"` // brightness: the level, 1-100
-	Delta      int     `json:"delta,omitempty"`      // brightness: a step from the showing level instead
+	Field      string  `json:"field,omitempty"`      // nudge: hue, sat, light or brightness
+	Delta      float64 `json:"delta,omitempty"`      // nudge: the step; brightness: a step from the showing level instead
 	On         bool    `json:"on,omitempty"`         // power
 	Slot       int     `json:"slot,omitempty"`       // preset, store, clear, move, key
 	To         int     `json:"to,omitempty"`         // move
@@ -50,6 +51,7 @@ const (
 	cmdGet        = "get"
 	cmdHsl        = "hsl"
 	cmdBrightness = "brightness"
+	cmdNudge      = "nudge"
 	cmdPower      = "power"
 	cmdToggle     = "toggle"
 	cmdPreset     = "preset"
@@ -86,6 +88,14 @@ type State struct {
 	Bridge      string    `json:"bridge"`      // "ok", "unpaired", or why the bridge could not be opened
 	Version     string    `json:"version"`     // the daemon's
 }
+
+// Fields a nudge can move.
+const (
+	fieldHue        = "hue"
+	fieldSat        = "sat"
+	fieldLight      = "light"
+	fieldBrightness = "brightness"
+)
 
 // Bridge values.
 const (
@@ -141,9 +151,13 @@ func (e *engine) apply(c Command) error {
 	case cmdBrightness:
 		v := c.Brightness
 		if c.Delta != 0 {
-			v = e.brightness + c.Delta
+			v = e.brightness + int(c.Delta)
 		}
 		e.nudged(func() { e.setBrightness(v) })
+	case cmdNudge:
+		var err error
+		e.nudged(func() { err = e.nudge(c.Field, c.Delta) })
+		return err
 	case cmdPower:
 		e.edit(func() { e.setPower(c.On) })
 	case cmdToggle:
@@ -182,7 +196,8 @@ func (e *engine) apply(c Command) error {
 // parseCommand turns a ctl command line into a Command:
 //
 //	hsl <h> <s> <l>        brightness <1-100>|+<n>|-<n>   power on|off
-//	toggle                 preset|store|clear <slot>      move <from> <to>
+//	nudge <field> <delta>  toggle                         preset|store|clear <slot>
+//	move <from> <to>
 //	key <slot> [<key>]     undo | redo                    room <name>
 //	begin | end | reconnect | get
 func parseCommand(args []string) (Command, error) {
@@ -206,10 +221,15 @@ func parseCommand(args []string) (Command, error) {
 	case cmdBrightness:
 		if err = need(1); err == nil {
 			if rest[0] != "" && (rest[0][0] == '+' || rest[0][0] == '-') {
-				_, err = fmt.Sscanf(rest[0], "%d", &c.Delta)
+				_, err = fmt.Sscanf(rest[0], "%g", &c.Delta)
 			} else {
 				_, err = fmt.Sscanf(rest[0], "%d", &c.Brightness)
 			}
+		}
+	case cmdNudge:
+		if err = need(2); err == nil {
+			c.Field = rest[0]
+			_, err = fmt.Sscanf(rest[1], "%g", &c.Delta)
 		}
 	case cmdPower:
 		if err = need(1); err == nil {

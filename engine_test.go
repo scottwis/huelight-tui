@@ -1012,3 +1012,22 @@ func TestRoomsOwnPresets(t *testing.T) {
 		t.Fatalf("redo room: %q %+v", e.room, e.presets[1])
 	}
 }
+
+func TestNudgesAddUp(t *testing.T) {
+	// A step, not a value: presses that land before the picker has seen
+	// the last answer still each move the slider.
+	e := fresh()
+	e.wantFull = false
+	e.observed.brightness = 60
+	e.show()
+	e.apply(Command{Cmd: cmdNudge, Field: fieldBrightness, Delta: 1})
+	e.apply(Command{Cmd: cmdNudge, Field: fieldBrightness, Delta: 1})
+	e.apply(Command{Cmd: cmdNudge, Field: fieldHue, Delta: 10})
+	e.apply(Command{Cmd: cmdNudge, Field: fieldSat, Delta: -0.1})
+	if e.brightness != 62 || math.Round(e.hue) != 40 || math.Abs(e.sat-0.1) > 0.001 {
+		t.Fatalf("nudges: %+v", shown(e))
+	}
+	if err := e.apply(Command{Cmd: cmdNudge, Field: "warmth", Delta: 1}); err == nil {
+		t.Fatal("an unknown field should be an error")
+	}
+}

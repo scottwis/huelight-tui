@@ -239,6 +239,18 @@ func TestKeyboardFlow(t *testing.T) {
 	}
 }
 
+func TestRepeatedArrowsBeforeAnAnswerAddUp(t *testing.T) {
+	p := newPicker(t)
+	p.m.pointAt(secSlider, 3)
+	p.do(func(m *Model) {
+		m.moveCursor(1, 0, false) // two presses before any state comes back
+		m.moveCursor(1, 0, false)
+	})
+	if p.m.st.Brightness != 62 {
+		t.Fatalf("two nudges from 60 gave %d", p.m.st.Brightness)
+	}
+}
+
 func TestShiftPresetCursorFollowsRowCollapse(t *testing.T) {
 	p := newPicker(t)
 	ps := make([]*Preset, 18)
