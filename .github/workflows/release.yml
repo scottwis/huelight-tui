@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# One release at a time, so run numbers map to tags in order.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The runner is Ubuntu; makepkg and the Arch Go toolchain live in this image.
+    container: archlinux:base-devel
+    steps:
+      - name: Install toolchain
+        run: pacman -Syu --noconfirm --needed go git github-cli
+      - uses: actions/checkout@v4
+      - name: Prepare an unprivileged builder
+        # makepkg refuses to run as root, and the container's user is root.
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "VERSION=$(make -s version)" >> "$GITHUB_ENV"
+      - name: Test
+        run: runuser -u builder -- env HOME=/home/builder make test
+      - name: Build
+        run: runuser -u builder -- env HOME=/home/builder make build
+      - name: Package
+        run: |
+          runuser -u builder -- env HOME=/home/builder \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            make package
+          ls -l dist/*.pkg.tar.*
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # gh creates the tag at --target when it does not exist yet. The tag
+        # carries the v prefix Go modules need; nothing else does.
+        run: |
+          gh release create "v$VERSION" dist/*.pkg.tar.* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "huelight $VERSION" --generate-notes
