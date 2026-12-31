@@ -1,0 +1,26 @@
+name: PR
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The runner is Ubuntu; makepkg and the Arch Go toolchain live in this image.
+    container: archlinux:base-devel
+    steps:
+      - name: Install toolchain
+        run: pacman -Syu --noconfirm --needed go git
+      - uses: actions/checkout@v4
+      - name: Trust the checkout
+        # The container runs as root; the checkout is owned by the runner's user.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Test
+        run: make test
+      - name: Build
+        run: make build
+      - name: Version
+        run: ./huelight -version
