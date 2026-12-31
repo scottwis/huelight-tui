@@ -44,6 +44,8 @@ type daemon struct {
 	lastRead   time.Time     // when the shown room was last read
 	staleAfter time.Duration // a reading older than this, with no picker open, is refreshed first
 	holder     *client       // the picker inside a begin/end bracket, whose going ends it
+	pollEvery  time.Duration
+	idleExit   time.Duration
 
 	readFn  readFunc  // the bridge's Read, or a test's
 	roomsFn roomsFunc // the bridge's Rooms, or a test's
@@ -55,7 +57,7 @@ type (
 )
 
 func newDaemon() *daemon {
-	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms, staleAfter: staleAfter}
+	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms, staleAfter: staleAfter, pollEvery: pollEvery, idleExit: idleExit}
 	d.exe = stampExe()
 	d.snd = newSender((*Bridge).Set, func(msg any) { d.events <- msg })
 	return d
@@ -159,20 +161,26 @@ func (c *client) send(line []byte) {
 	}
 }
 
-// run is the loop that owns the engine.
+// run is the loop that owns the engine. The room is polled while a picker
+// is open; the idle clock counts from the last picker's arrival or
+// departure, not from the daemon's own reads and timers, so a bridge that
+// is away does not keep it alive.
 func (d *daemon) run(activated bool) {
-	poll := time.NewTicker(pollEvery)
+	poll := time.NewTicker(d.pollEvery)
 	poll.Stop()
+	polling := false
 	polls := 0
-	idle := time.NewTimer(idleExit)
+	idle := time.NewTimer(d.idleExit)
 	for {
 		select {
 		case ev := <-d.events:
 			switch ev := ev.(type) {
 			case clientMsg:
 				d.onCommand(ev.c, ev.cmd)
+				resetTimer(idle, d.idleExit)
 			case clientGone:
 				d.onGone(ev.c)
+				resetTimer(idle, d.idleExit)
 			default:
 				if r, ok := ev.(readMsg); ok && r.err == nil && r.room == d.eng.room {
 					d.lastRead = time.Now()
@@ -191,32 +199,30 @@ func (d *daemon) run(activated bool) {
 				d.snd.close()
 				return
 			}
-			idle.Reset(idleExit)
+			idle.Reset(d.idleExit)
 			continue
 		}
-		// Read the room while a picker is on screen, and not otherwise.
-		open := 0
-		for c := range d.clients {
-			if c.open {
-				open++
+		if open := d.anyOpen(); open != polling {
+			polling = open
+			if open {
+				poll.Reset(d.pollEvery)
+			} else {
+				poll.Stop()
 			}
-		}
-		if open > 0 {
-			poll.Reset(pollEvery)
-		} else {
-			poll.Stop()
-		}
-		if len(d.clients) == 0 {
-			if !idle.Stop() {
-				select {
-				case <-idle.C:
-				default:
-				}
-			}
-			idle.Reset(idleExit)
 		}
 		d.broadcast()
 	}
+}
+
+// resetTimer restarts a timer that may or may not have fired.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
 
 // onCommand applies a picker's command, or queues it behind a reading of

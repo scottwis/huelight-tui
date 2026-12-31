@@ -19,6 +19,13 @@ import (
 // after a moment and sends succeed; without, the daemon runs unpaired.
 func startDaemonForTest(t *testing.T, fake *fakeBridge) string {
 	t.Helper()
+	path, d := newDaemonForTest(t, fake)
+	go d.run(false)
+	return path
+}
+
+func newDaemonForTest(t *testing.T, fake *fakeBridge) (string, *daemon) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
 	dir := t.TempDir()
@@ -43,27 +50,82 @@ func startDaemonForTest(t *testing.T, fake *fakeBridge) string {
 		d.eng.refresh()
 	}
 	go d.accept(ln)
-	go d.run(false)
 	t.Cleanup(func() { ln.Close() })
-	return path
+	return path, d
 }
 
-// fakeBridge answers reads after a delay: with st, or per room from rooms.
+// fakeBridge answers reads after a delay: with st, or per room from rooms,
+// or with an error when fail is set.
 type fakeBridge struct {
 	mu    sync.Mutex
 	st    RoomState
 	rooms map[string]RoomState
 	delay time.Duration
+	fail  bool
+	reads int
 }
 
 func (f *fakeBridge) read(_ *Bridge, _ context.Context, room string, _ bool) (RoomState, error) {
 	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
+	if f.fail {
+		return RoomState{}, errorString("bridge away")
+	}
 	if st, ok := f.rooms[room]; ok {
 		return st, nil
 	}
 	return f.st, nil
+}
+
+func (f *fakeBridge) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
+func TestPollingIsNotResetByTraffic(t *testing.T) {
+	// A picker asking for the state many times a second must not keep
+	// the poll from ever firing.
+	fake := &fakeBridge{st: RoomState{On: true, Brightness: 40}}
+	path, d := newDaemonForTest(t, fake)
+	d.pollEvery = 100 * time.Millisecond
+	go d.run(false)
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write(encode(Command{Cmd: cmdOpen}))
+	go func() {
+		for i := 0; i < 60; i++ {
+			c.Write(encode(Command{Cmd: cmdGet}))
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	time.Sleep(650 * time.Millisecond)
+	if n := fake.count(); n < 4 {
+		t.Fatalf("only %d reads in 650ms with a 100ms poll under traffic", n)
+	}
+}
+
+func TestIdleExitIsNotExtendedByReadRetries(t *testing.T) {
+	// The bridge is away and nobody is connected: the reread loop must
+	// not keep the daemon from leaving.
+	fake := &fakeBridge{fail: true, delay: 10 * time.Millisecond}
+	path, d := newDaemonForTest(t, fake)
+	d.idleExit = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() { d.run(true); close(done) }()
+	if _, err := control(path, Command{Cmd: cmdPower, On: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the daemon did not leave while its reads kept failing")
+	}
 }
 
 func (f *fakeBridge) set(st RoomState) {
