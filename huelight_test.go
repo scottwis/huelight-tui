@@ -248,28 +248,71 @@ func TestResolveVersion(t *testing.T) {
 
 // fresh is a model for one room with a bridge, as newModel leaves it before
 // the first read.
+// recorder stands in for the sender: it keeps what the model hands over.
+type recorder struct{ edits []roomEdit }
+
+func (r *recorder) push(e roomEdit) { r.edits = append(r.edits, e) }
+
 func fresh() Model {
-	m := Model{room: "Basement", bridge: &Bridge{}, selected: -1, wantFull: true,
+	m := Model{room: "Basement", bridge: &Bridge{}, out: &recorder{}, selected: -1, wantFull: true,
 		observed: lights{hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true}}
 	m.show()
+	return m
+}
+
+func rec(m *Model) *recorder { return m.out.(*recorder) }
+
+// sendNow is what the debounce running out does.
+func sendNow(m *Model) { m.push() }
+
+// queued is how many edits the sender holds.
+func queued(m *Model) int { return len(rec(m).edits) }
+
+// last is what the bridge will have once the newest handed-over edit lands.
+func last(m *Model) partial {
+	es := rec(m).edits
+	if len(es) == 0 {
+		return partial{}
+	}
+	_, carried := toSet(es[len(es)-1].want)
+	return carried
+}
+
+// lastOpts is the bridge request for the newest handed-over edit.
+func lastOpts(m *Model) SetOpts {
+	es := rec(m).edits
+	o, _ := toSet(es[len(es)-1].want)
+	return o
+}
+
+// result reports the outcome of the oldest handed-over edit, as the sender
+// would; ok and failed are its two shapes.
+func result(m Model, err error) Model {
+	r := rec(&m)
+	if len(r.edits) == 0 {
+		panic("no edit to report")
+	}
+	e := r.edits[0]
+	r.edits = r.edits[1:]
+	_, carried := toSet(e.want)
+	mm, _ := m.Update(sentMsg{room: e.room, carried: carried, gen: e.gen, err: err})
+	return mm.(Model)
+}
+
+func ok(m Model) Model     { return result(m, nil) }
+func failed(m Model) Model { return result(m, errors.New("timeout")) }
+
+// drain reports every handed-over edit as taken, in order.
+func drain(m Model) Model {
+	for queued(&m) > 0 {
+		m = ok(m)
+	}
 	return m
 }
 
 // reading is what a read started now against m would return.
 func reading(m *Model, st RoomState, full bool) readMsg {
 	return readMsg{room: m.room, gen: m.writeGen, started: time.Now(), st: st, full: full}
-}
-
-// failTwice fails the in-flight send and its one retry.
-func failTwice(m Model) Model {
-	mm, cmd := m.Update(sentMsg{err: errors.New("timeout")})
-	m = mm.(Model)
-	if cmd == nil || !m.unsent() {
-		panic("first failure should schedule a retry")
-	}
-	m.send()
-	mm, _ = m.Update(sentMsg{err: errors.New("timeout")})
-	return mm.(Model)
 }
 
 var warmWhite = RoomState{On: true, Brightness: 40, X: 0.4572, Y: 0.4099, HasXY: true} // hue 39
@@ -319,28 +362,27 @@ func TestEditSupersedesQueuedOff(t *testing.T) {
 	if !m.on || !m.want.on || !m.want.colour {
 		t.Fatalf("edit after off: on=%v want=%+v", m.on, m.want)
 	}
-	cmd := m.send()
-	if cmd == nil || !m.inFlight || m.sent.on != true || !m.sent.colour {
-		t.Fatalf("send should carry On with the colour: %+v", m.sent)
+	sendNow(&m)
+	if queued(&m) != 1 || last(&m).on != true || !last(&m).colour {
+		t.Fatalf("send should carry On with the colour: %+v", last(&m))
 	}
 	// Off goes alone; a colour edited before it stays shown and waits for
 	// the next On.
 	m = fresh()
 	m.setHsl(200, 1, 0.5, false)
 	m.setPower(false)
-	m.send()
-	if m.want.on || !m.want.colour || m.sent.colour || !m.sent.power || math.Round(m.hue) != 200 {
-		t.Fatalf("off should send alone and keep the colour: want=%+v sent=%+v", m.want, m.sent)
+	sendNow(&m)
+	if m.want.on || !m.want.colour || last(&m).colour || !last(&m).power || math.Round(m.hue) != 200 {
+		t.Fatalf("off should send alone and keep the colour: want=%+v sent=%+v", m.want, last(&m))
 	}
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	m = ok(m)
 	if m.observed.on || !m.want.colour || m.want.power || m.unsent() {
 		t.Fatalf("after off: observed=%+v want=%+v unsent=%v", m.observed, m.want, m.unsent())
 	}
 	m.setPower(true)
-	m.send()
-	if !m.sent.colour || !m.sent.on || math.Round(m.sent.hue) != 200 {
-		t.Fatalf("on should carry the waiting colour: %+v", m.sent)
+	sendNow(&m)
+	if !last(&m).colour || !last(&m).on || math.Round(last(&m).hue) != 200 {
+		t.Fatalf("on should carry the waiting colour: %+v", last(&m))
 	}
 }
 
@@ -350,17 +392,14 @@ func TestOffSnapshotKeepsColourForOn(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
 	m.edit(func() { m.setHsl(240, 1, 0.5, false); m.setBrightness(40, false) })
-	m.send()
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.edit(func() { m.setPower(false) })
-	m.send()
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.edit(func() { m.setHsl(0, 1, 0.5, false); m.setBrightness(80, false) })
-	m.send()
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	if m.observed.hue != 0 || m.observed.brightness != 80 || !m.observed.on {
 		t.Fatalf("setup: observed=%+v", m.observed)
 	}
@@ -368,19 +407,18 @@ func TestOffSnapshotKeepsColourForOn(t *testing.T) {
 	if m.on || math.Round(m.hue) != 240 || m.brightness != 40 {
 		t.Fatalf("undo should show the off step with its colour: on=%v hue=%.0f brightness=%d", m.on, m.hue, m.brightness)
 	}
-	m.send()
-	if m.sent.colour || !m.sent.power || m.sent.on {
-		t.Fatalf("undo to off should send Off alone: %+v", m.sent)
+	sendNow(&m)
+	if last(&m).colour || !last(&m).power || last(&m).on {
+		t.Fatalf("undo to off should send Off alone: %+v", last(&m))
 	}
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	m = ok(m)
 	if math.Round(m.hue) != 240 || m.brightness != 40 || m.on {
 		t.Fatalf("after Off confirmed: hue=%.0f brightness=%d on=%v", m.hue, m.brightness, m.on)
 	}
 	m.edit(func() { m.setPower(true) })
-	m.send()
-	if !m.sent.colour || math.Round(m.sent.hue) != 240 || m.sent.brightness != 40 || !m.sent.on {
-		t.Fatalf("On should carry blue at 40: %+v", m.sent)
+	sendNow(&m)
+	if !last(&m).colour || math.Round(last(&m).hue) != 240 || last(&m).brightness != 40 || !last(&m).on {
+		t.Fatalf("On should carry blue at 40: %+v", last(&m))
 	}
 }
 
@@ -389,15 +427,15 @@ func TestSendConfirmsAndStaleReadsAreDropped(t *testing.T) {
 	m.setHsl(200, 1, 0.5, false)
 	m.readCmd(false)
 	stale := reading(&m, RoomState{On: true, Brightness: 100}, false) // began before the send completes
-	if m.send() == nil {
+	sendNow(&m)
+	if queued(&m) != 1 {
 		t.Fatal("send should start")
 	}
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
-	if !m.want.empty() || math.Round(m.observed.hue) != 200 || math.Round(m.hue) != 200 || m.inFlight {
+	m = ok(m)
+	if !m.want.empty() || math.Round(m.observed.hue) != 200 || math.Round(m.hue) != 200 || m.pending != 0 {
 		t.Fatalf("after confirm: want=%+v observed=%+v shown hue=%.0f", m.want, m.observed, m.hue)
 	}
-	mm, _ = m.Update(stale)
+	mm, _ := m.Update(stale)
 	m = mm.(Model)
 	if math.Round(m.observed.hue) != 200 || m.readInFlight {
 		t.Fatalf("stale read applied or left in flight: %+v", m.observed)
@@ -424,18 +462,22 @@ func TestSendConfirmsAndStaleReadsAreDropped(t *testing.T) {
 func TestEditDuringSendIsSentAfterwards(t *testing.T) {
 	m := fresh()
 	m.setBrightness(30, false)
-	m.send()
+	sendNow(&m)
 	m.setBrightness(60, false) // newer than what is in flight
-	if m.send() != nil || !m.sendQueued {
-		t.Fatal("second send should queue behind the first")
+	sendNow(&m)
+	if queued(&m) != 2 || last(&m).brightness != 60 {
+		t.Fatal("the newer edit should be handed over behind the first")
 	}
-	mm, cmd := m.Update(sentMsg{})
-	m = mm.(Model)
-	if cmd == nil || !m.want.bright || m.want.brightness != 60 || m.brightness != 60 {
+	m = ok(m) // the 30 lands
+	if !m.want.bright || m.want.brightness != 60 || m.brightness != 60 {
 		t.Fatalf("newer edit lost at confirmation: want=%+v shown=%d", m.want, m.brightness)
 	}
 	if m.observed.brightness != 30 {
 		t.Fatalf("confirmed send not observed: %+v", m.observed)
+	}
+	m = ok(m) // the 60 lands
+	if !m.want.empty() || m.observed.brightness != 60 {
+		t.Fatalf("after both: want=%+v observed=%+v", m.want, m.observed)
 	}
 }
 
@@ -446,14 +488,13 @@ func TestRoomReplyAndFullReadBookkeeping(t *testing.T) {
 	m := fresh()
 	m.readCmd(false)
 	m.setHsl(200, 1, 0.5, false)
-	m.send()
+	sendNow(&m)
 	m.switchRoom("Kitchen")
 	if !m.want.empty() || !m.wantFull || math.Round(m.hue) != 200 {
 		t.Fatalf("after switch: want=%+v wantFull=%v hue=%.0f", m.want, m.wantFull, m.hue)
 	}
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
-	if m.inFlight || !m.want.empty() || !m.wantFull {
+	m = ok(m)
+	if m.pending != 0 || !m.want.empty() || !m.wantFull {
 		t.Fatalf("old room's send confirmed into the new room: %+v", m)
 	}
 	mm, cmd := m.Update(readMsg{room: "Basement", gen: 0, started: time.Now(), st: warmWhite})
@@ -532,30 +573,29 @@ func TestUndoRestoresThroughWant(t *testing.T) {
 func TestFailedSendKeepsNewerEdits(t *testing.T) {
 	m := fresh()
 	m.setBrightness(30, false)
-	m.send()
+	sendNow(&m)
 	m.setBrightness(60, false)
-	m.send() // queued behind the first
-	mm, cmd := m.Update(sentMsg{err: errors.New("timeout")})
-	m = mm.(Model)
-	if cmd == nil || !m.want.bright || m.want.brightness != 60 || m.brightness != 60 {
-		t.Fatalf("newer edit dropped by the failure: want=%+v shown=%d resent=%v", m.want, m.brightness, cmd != nil)
+	sendNow(&m) // behind the first
+	m = failed(m)
+	if !m.want.bright || m.want.brightness != 60 || m.brightness != 60 || queued(&m) != 1 {
+		t.Fatalf("newer edit dropped by the failure: want=%+v shown=%d", m.want, m.brightness)
 	}
 	// With nothing newer, the failed edit is dropped and the display
 	// returns to what the bridge has.
 	m = fresh()
 	m.setBrightness(30, false)
-	m.send()
-	if m = failTwice(m); !m.want.empty() || m.brightness != 100 || !m.unreachable {
+	sendNow(&m)
+	if m = failed(m); !m.want.empty() || m.brightness != 100 || !m.unreachable {
 		t.Fatalf("failed edit kept: want=%+v shown=%d", m.want, m.brightness)
 	}
 	// A failure for the room left does not touch the new room's edits.
 	m = fresh()
 	m.setBrightness(30, false)
-	m.send()
+	sendNow(&m)
 	m.switchRoom("Kitchen")
 	m.setBrightness(80, false)
-	mm, _ = m.Update(sentMsg{err: errors.New("timeout")})
-	if m = mm.(Model); m.want.brightness != 80 || m.brightness != 80 {
+	m = failed(m)
+	if m.want.brightness != 80 || m.brightness != 80 {
 		t.Fatalf("other room's failure cleared edits: want=%+v shown=%d", m.want, m.brightness)
 	}
 }
@@ -570,10 +610,6 @@ func TestFailedSendKeepsNewerEdits(t *testing.T) {
 //   - once everything is sent and confirmed, the bridge has the latest
 //     edit of every field, and shows the same as the picker.
 func TestInterleavings(t *testing.T) {
-	type op struct {
-		room string
-		o    SetOpts
-	}
 	rooms := []string{"Basement", "Kitchen"}
 	for seed := int64(0); seed < 3000; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -594,9 +630,9 @@ func TestInterleavings(t *testing.T) {
 		m := fresh()
 		m.observed = bridge[m.room]
 		m.show()
-		var inFlight *op
 		var pendingRead *readMsg
 		wantBefore := m.want
+		sessionGen := 0 // editGen when the room was last entered
 
 		check := func(step string) {
 			t.Helper()
@@ -619,58 +655,31 @@ func TestInterleavings(t *testing.T) {
 			}
 			bridge[r] = l
 		}
-		startSend := func() {
-			if cmd := m.send(); cmd != nil {
-				inFlight = &op{room: m.sentRoom, o: SetOpts{}}
-				// What send() built, re-derived from sent so the test does not run the command.
-				s := m.sent
-				if s.power && !s.on {
-					inFlight.o.Off = true
-				} else {
-					if s.colour {
-						c := hslToRGB(s.hue, s.sat, s.light)
-						inFlight.o.Colour = &c
-					}
-					if s.bright {
-						inFlight.o.Brightness = s.brightness
-					}
-				}
-			}
-		}
+		// The recorder is the sender's queue; the simulated bridge takes the
+		// oldest edit when the test says so.
+		startSend := func() { sendNow(&m) }
 		finishSend := func(ok bool) {
-			if inFlight == nil {
+			r := rec(&m)
+			if len(r.edits) == 0 {
 				return
 			}
-			if ok {
-				apply(inFlight.o, inFlight.room)
-			}
+			e := r.edits[0]
+			r.edits = r.edits[1:]
+			o, carried := toSet(e.want)
 			var err error
-			if !ok {
+			if ok {
+				apply(o, e.room)
+			} else {
 				err = errors.New("bridge away")
 			}
-			failedRoom := inFlight.room
-			inFlight = nil
-			mm, cmd := m.Update(sentMsg{err: err})
+			// The bridge refused (and its retry): with nothing newer for the
+			// room, or the edit from before the room was left, it is gone and
+			// the picker shows what the bridge has (the status line says so).
+			dropped := !ok && (e.room != m.room || e.gen < sessionGen || m.editGen == e.gen)
+			mm, _ := m.Update(sentMsg{room: e.room, carried: carried, gen: e.gen, err: err})
 			m = mm.(Model)
-			if !ok && failedRoom == m.room && !m.unsent() {
-				// The bridge refused and nothing newer was pending: the
-				// picker drops the edit and shows what the bridge has.
-				want[failedRoom] = &expect{}
-			}
-			if cmd != nil && m.inFlight { // a queued send started
-				inFlight = &op{room: m.sentRoom}
-				s := m.sent
-				if s.power && !s.on {
-					inFlight.o.Off = true
-				} else {
-					if s.colour {
-						c := hslToRGB(s.hue, s.sat, s.light)
-						inFlight.o.Colour = &c
-					}
-					if s.bright {
-						inFlight.o.Brightness = s.brightness
-					}
-				}
+			if dropped {
+				want[e.room] = &expect{}
 			}
 		}
 		startRead := func(full bool) {
@@ -697,7 +706,14 @@ func TestInterleavings(t *testing.T) {
 			mm, cmd := m.Update(msg)
 			m = mm.(Model)
 			if before != m.want {
-				t.Fatalf("seed %d: a read changed want from %+v to %+v", seed, before, m.want)
+				// The one change a read may make: colour and brightness
+				// waiting for the next On are moot once it finds the lights
+				// on without them (an Off that failed, or another controller).
+				moot := !before.power && (before.colour || before.bright) && m.observed.on && m.want.empty()
+				if !moot {
+					t.Fatalf("seed %d: a read changed want from %+v to %+v", seed, before, m.want)
+				}
+				want[m.room].colour, want[m.room].bright = nil, nil
 			}
 			if cmd != nil && m.readInFlight { // a follow-up read started
 				m.readInFlight = false
@@ -707,7 +723,8 @@ func TestInterleavings(t *testing.T) {
 
 		for step := 0; step < 40; step++ {
 			r := m.room
-			switch k := rng.Intn(12); {
+			k := rng.Intn(12)
+			switch {
 			case k < 2:
 				h, s, l := float64(rng.Intn(360)), 1.0, 0.5
 				m.setHsl(h, s, l, false)
@@ -733,30 +750,34 @@ func TestInterleavings(t *testing.T) {
 			case k < 11:
 				finishRead()
 			default:
-				// Rooms are only left with nothing pending, as a user would
-				// after the debounce; unsent edits are forgotten by design.
-				if m.want.empty() && inFlight == nil {
-					next := rooms[rng.Intn(len(rooms))]
-					if next != m.room {
-						m.switchRoom(next)
-						m.observed = m.want.over(m.observed)
-						startRead(true)
+				// Rooms are left at any time: unsent edits go with the switch,
+				// but colour and brightness waiting behind an Off are forgotten,
+				// as the display will show the bridge's state on return.
+				if next := rooms[rng.Intn(len(rooms))]; next != m.room {
+					if w := m.want; (w.colour || w.bright) && (!w.power || !w.on) {
+						want[r].colour, want[r].bright = nil, nil
 					}
+					m.switchRoom(next)
+					sessionGen = m.editGen
+					startRead(true)
 				}
 			}
 			m.confirmedAt = time.Time{} // the simulated bridge has no lag
 			check(fmt.Sprintf("step %d", step))
+			if os.Getenv("TRACE_SEED") == fmt.Sprint(seed) {
+				t.Logf("step %2d k=%2d room=%s want=%+v obs=%+v queue=%d gen=%d pushed=%d bridgeK=%+v expK=%v", step, k, m.room, m.want, m.observed, queued(&m), m.editGen, m.pushedGen, bridge["Kitchen"], want["Kitchen"].bright)
+			}
 			// want may only change through the paths above.
 			if m.want != wantBefore {
 				wantBefore = m.want
 			}
 		}
 		// Flush: send and confirm until nothing is pending, then read.
-		for i := 0; i < 10 && (m.unsent() || inFlight != nil); i++ {
+		for i := 0; i < 100 && (m.unsent() || queued(&m) > 0); i++ {
 			startSend()
 			finishSend(true)
 		}
-		if m.unsent() || inFlight != nil {
+		if m.unsent() || queued(&m) > 0 {
 			t.Fatalf("seed %d: could not flush: want=%+v", seed, m.want)
 		}
 		pendingRead = nil
@@ -800,33 +821,42 @@ func TestFailedSendRevertsSelection(t *testing.T) {
 	if m.selected != 1 {
 		t.Fatalf("setup: selected=%d", m.selected)
 	}
-	m.send()
-	if m = failTwice(m); m.selected == 1 || math.Round(m.hue) != 30 {
+	sendNow(&m)
+	if m = failed(m); m.selected == 1 || math.Round(m.hue) != 30 {
 		t.Fatalf("failed preset still selected: selected=%d hue=%.0f", m.selected, m.hue)
 	}
 }
 
-func TestOnlyUnsentEditsScheduleASend(t *testing.T) {
-	// Every mouse event asks pendingSend; while a send is in flight with
-	// nothing edited since, that must not restart the debounce.
+func TestOnlyEditsScheduleASend(t *testing.T) {
+	// The Update wrapper starts the debounce once per edit; pointer motion
+	// after it, or while the edit is out, must not restart it.
 	m := fresh()
-	if m.pendingSend() != nil {
+	m.width, m.height = 120, 40
+	motion := settleMsg(-1) // a message that changes nothing, as pointer motion does
+	mm, cmd := m.Update(motion)
+	if m = mm.(Model); cmd != nil {
 		t.Fatal("nothing to send")
 	}
 	m.setHsl(200, 1, 0.5, false)
-	if m.pendingSend() == nil {
+	mm, cmd = m.Update(motion)
+	if m = mm.(Model); cmd == nil || m.needSend {
 		t.Fatal("an edit should schedule a send")
 	}
-	seq := m.sendSeq
-	if m.pendingSend() != nil || m.sendSeq != seq {
+	mm, cmd = m.Update(motion)
+	if m = mm.(Model); cmd != nil {
 		t.Fatal("pointer motion after the edit must not restart the debounce")
 	}
-	m.send()
-	if m.pendingSend() != nil || m.sendSeq != seq {
-		t.Fatal("an in-flight edit must not keep rescheduling")
+	mm, _ = m.Update(debounceMsg{})
+	if m = mm.(Model); queued(&m) != 1 {
+		t.Fatal("the debounce should hand the edit over")
+	}
+	mm, _ = m.Update(debounceMsg{})
+	if m = mm.(Model); queued(&m) != 1 {
+		t.Fatal("a stale debounce must not hand it over again")
 	}
 	m.setBrightness(40, false)
-	if m.pendingSend() == nil {
+	mm, cmd = m.Update(motion)
+	if m = mm.(Model); cmd == nil {
 		t.Fatal("a newer edit should schedule again")
 	}
 }
@@ -860,8 +890,8 @@ func TestWaitingColourIsDroppedWhenLightsAreOnWithoutIt(t *testing.T) {
 	m.wantFull = false
 	m.setHsl(200, 1, 0.5, false)
 	m.setPower(false)
-	m.send()
-	m = failTwice(m)
+	sendNow(&m)
+	m = failed(m)
 	if !m.want.empty() || math.Round(m.hue) != 30 || !m.on {
 		t.Fatalf("after failed Off: want=%+v hue=%.0f on=%v", m.want, m.hue, m.on)
 	}
@@ -871,15 +901,14 @@ func TestWaitingColourIsDroppedWhenLightsAreOnWithoutIt(t *testing.T) {
 	m.wantFull = false
 	m.setHsl(200, 1, 0.5, false)
 	m.setPower(false)
-	m.send()
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	if !m.want.colour || m.on {
 		t.Fatalf("after Off: want=%+v on=%v", m.want, m.on)
 	}
 	m.confirmedAt = time.Time{}
 	m.readCmd(false)
-	mm, _ = m.Update(reading(&m, RoomState{On: true, Brightness: 100}, false))
+	mm, _ := m.Update(reading(&m, RoomState{On: true, Brightness: 100}, false))
 	if m = mm.(Model); m.want.colour || !m.on || math.Round(m.hue) != 30 {
 		t.Fatalf("after lights found on: want=%+v on=%v hue=%.0f", m.want, m.on, m.hue)
 	}
@@ -892,13 +921,12 @@ func TestRoomBounceKeepsSettleWindow(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
 	m.setHsl(200, 1, 0.5, false)
-	m.send()
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.switchRoom("Kitchen")
 	m.switchRoom("Basement")
 	m.readCmd(true)
-	mm, _ = m.Update(reading(&m, warmWhite, true))
+	mm, _ := m.Update(reading(&m, warmWhite, true))
 	if m = mm.(Model); math.Round(m.hue) != 200 || !m.wantFull {
 		t.Fatalf("stale reading applied after a room bounce: hue=%.0f wantFull=%v", m.hue, m.wantFull)
 	}
@@ -909,10 +937,10 @@ func TestRoomSwitchSendsPendingEdits(t *testing.T) {
 	m.wantFull = false
 	m.setHsl(200, 1, 0.5, false) // inside the debounce
 	m.roomOpen, m.rooms, m.roomIndex = true, []string{"Basement", "Kitchen"}, 1
-	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = mm.(Model)
-	if cmd == nil || !m.inFlight || m.sentRoom != "Basement" || !m.sent.colour || m.room != "Kitchen" {
-		t.Fatalf("pending edit not sent to the room it was made in: inFlight=%v sentRoom=%q room=%q", m.inFlight, m.sentRoom, m.room)
+	if e := rec(&m).edits; len(e) != 1 || e[0].room != "Basement" || !e[0].want.colour || m.room != "Kitchen" {
+		t.Fatalf("pending edit not sent to the room it was made in: edits=%+v room=%q", e, m.room)
 	}
 }
 
@@ -971,9 +999,12 @@ func TestQuitSendsPendingEdit(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
 	m.setBrightness(40, false)
-	cmd := m.quit()
-	if cmd == nil || !m.inFlight || m.sent.brightness != 40 {
-		t.Fatalf("quit should send what the debounce held: inFlight=%v sent=%+v", m.inFlight, m.sent)
+	if cmd := m.quit(); cmd != nil || !m.quitting || last(&m).brightness != 40 {
+		t.Fatalf("quit should hand over what the debounce held and wait: quitting=%v last=%+v", m.quitting, last(&m))
+	}
+	mm, cmd := m.Update(sentMsg{room: "Basement", carried: last(&m), gen: m.editGen})
+	if m = mm.(Model); cmd == nil {
+		t.Fatal("quit should follow the last confirmation")
 	}
 }
 
@@ -995,13 +1026,12 @@ func TestSelectionAfterEnteringRoomWithSameLights(t *testing.T) {
 func TestFullReadRoundTripDoesNotDrift(t *testing.T) {
 	m := fresh()
 	m.setHsl(8, 1, 0.5, false)
-	m.send()
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.confirmedAt = time.Time{}
 	m.readCmd(true)
 	x, y := rgbToXY(hslToRGB(8, 1, 0.5))
-	mm, _ = m.Update(reading(&m, RoomState{On: true, Brightness: 100, X: x, Y: y, HasXY: true}, true))
+	mm, _ := m.Update(reading(&m, RoomState{On: true, Brightness: 100, X: x, Y: y, HasXY: true}, true))
 	if m = mm.(Model); m.hue != 8 {
 		t.Fatalf("the bridge's round trip moved the slider: hue=%.1f", m.hue)
 	}
@@ -1011,93 +1041,59 @@ func TestRoomSwitchDuringSendKeepsNewerEdit(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
 	m.setBrightness(30, false)
-	m.send()
-	m.setBrightness(60, false) // newer, queued behind the first
+	sendNow(&m)
+	m.setBrightness(60, false) // newer, still inside the debounce
 	m.switchRoom("Kitchen")
-	if len(m.parting) != 1 || m.parting[0].room != "Basement" || m.parting[0].want.brightness != 60 {
-		t.Fatalf("newer edit not kept for the room left: %+v", m.parting)
+	if e := rec(&m).edits; len(e) != 2 || e[1].room != "Basement" || e[1].want.brightness != 60 {
+		t.Fatalf("newer edit not handed over for the room left: %+v", e)
 	}
-	mm, cmd := m.Update(sentMsg{}) // the 30 completes
-	m = mm.(Model)
-	if cmd == nil || !m.inFlight || m.sentRoom != "Basement" || m.sent.brightness != 60 {
-		t.Fatalf("60 not sent to Basement after the first send: inFlight=%v room=%q sent=%+v", m.inFlight, m.sentRoom, m.sent)
-	}
-	// Its confirmation does not touch Kitchen.
+	// Basement's confirmations do not touch Kitchen.
 	m.setBrightness(80, false)
 	before := m.observed
-	mm, _ = m.Update(sentMsg{})
-	if m = mm.(Model); m.want.brightness != 80 || m.observed != before {
+	m = ok(m)
+	m = ok(m)
+	if m.want.brightness != 80 || m.observed != before || m.pending != 0 {
 		t.Fatalf("Basement's confirmation landed in Kitchen: want=%+v observed=%+v", m.want, m.observed)
 	}
 }
 
-func TestQuitWaitsForInFlightSend(t *testing.T) {
+func TestQuitWaitsForOutstandingSends(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
 	m.setBrightness(30, false)
-	m.send()
+	sendNow(&m)
 	m.setBrightness(60, false)
-	if cmd := m.quit(); cmd != nil || !m.quitting {
-		t.Fatal("quit during a send should wait")
+	if cmd := m.quit(); cmd != nil || !m.quitting || queued(&m) != 2 {
+		t.Fatal("quit should hand the newer edit over and wait")
 	}
-	mm, cmd := m.Update(sentMsg{})
-	m = mm.(Model)
-	if cmd == nil || !m.inFlight || m.sent.brightness != 60 {
-		t.Fatalf("the newer edit should be sent before quitting: inFlight=%v sent=%+v", m.inFlight, m.sent)
+	m = ok(m)
+	if m.pending != 1 {
+		t.Fatal("one still out")
+	}
+	e := rec(&m).edits[0]
+	_, carried := toSet(e.want)
+	_, cmd := m.Update(sentMsg{room: e.room, carried: carried, gen: e.gen})
+	if cmd == nil {
+		t.Fatal("quit should follow the last confirmation")
 	}
 }
 
-func TestTwoRoomSwitchesDuringSendKeepBoth(t *testing.T) {
+func TestDepartingEditsKeepTheirRoomAndMode(t *testing.T) {
 	m := fresh()
 	m.wantFull = false
-	m.setBrightness(30, false)
-	m.send()
-	m.setBrightness(60, false)
-	m.switchRoom("Kitchen")
-	m.setBrightness(70, false)
-	m.switchRoom("Dining")
-	if len(m.parting) != 2 {
-		t.Fatalf("both departures should be kept: %+v", m.parting)
-	}
-	var sentTo []string
-	for i := 0; i < 3; i++ {
-		mm, _ := m.Update(sentMsg{})
-		m = mm.(Model)
-		if m.inFlight {
-			sentTo = append(sentTo, fmt.Sprintf("%s=%d", m.sentRoom, m.sent.brightness))
-		}
-	}
-	if got := strings.Join(sentTo, " "); got != "Basement=60 Kitchen=70" {
-		t.Fatalf("departing edits sent as %q", got)
-	}
-	if m.inFlight || len(m.parting) != 0 {
-		t.Fatalf("queue not drained: inFlight=%v parting=%+v", m.inFlight, m.parting)
-	}
-}
-
-func TestRoomSwitchDuringSendKeepsDefaultWhite(t *testing.T) {
-	m := fresh()
-	m.wantFull = false
-	m.setBrightness(30, false)
-	m.send()
 	m.presets = normalizePresets([]*Preset{{H: 30, S: 0.2, L: 0.9}, {Key: "a", H: 200, S: 1, L: 0.5}})
 	m.selected = 1
 	m.cursorActive, m.cursorSection, m.cursorIndex = true, secPreset, 0
 	m.activateCursor() // the default preset: a colour temperature
-	if m.selected != 0 {
-		t.Fatalf("setup: selected=%d", m.selected)
-	}
 	m.switchRoom("Kitchen")
-	if len(m.parting) != 1 || !m.parting[0].want.white {
-		t.Fatalf("default-white mode lost on departure: %+v", m.parting)
+	m.setBrightness(70, false)
+	m.switchRoom("Dining")
+	e := rec(&m).edits
+	if len(e) != 2 || e[0].room != "Basement" || !e[0].want.white || e[1].room != "Kitchen" || e[1].want.brightness != 70 {
+		t.Fatalf("departures handed over as %+v", e)
 	}
-	mm, cmd := m.Update(sentMsg{})
-	m = mm.(Model)
-	if cmd == nil || !m.inFlight || m.sentRoom != "Basement" {
-		t.Fatal("no departing send")
-	}
-	if got := m.sentOpts; got.Mirek != defaultMirek || got.Colour != nil {
-		t.Fatalf("departing default preset sent as %+v, want mirek %d", got, defaultMirek)
+	if o, _ := toSet(e[0].want); o.Mirek != defaultMirek || o.Colour != nil {
+		t.Fatalf("departing default preset would be sent as %+v, want mirek %d", o, defaultMirek)
 	}
 }
 
@@ -1112,17 +1108,16 @@ func TestDefaultWhiteSurvivesABrightnessEdit(t *testing.T) {
 	if m.selected == 0 {
 		t.Fatal("setup: the brightness edit should deselect the preset")
 	}
-	m.send()
-	if m.sentOpts.Mirek != defaultMirek || m.sentOpts.Colour != nil {
-		t.Fatalf("default preset sent as %+v, want mirek %d", m.sentOpts, defaultMirek)
+	sendNow(&m)
+	if lastOpts(&m).Mirek != defaultMirek || lastOpts(&m).Colour != nil {
+		t.Fatalf("default preset sent as %+v, want mirek %d", lastOpts(&m), defaultMirek)
 	}
 	// A colour of the user's own is xy again.
 	m.setHsl(200, 1, 0.5, false)
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
-	m.send()
-	if m.sentOpts.Colour == nil || m.sentOpts.Mirek != 0 {
-		t.Fatalf("own colour sent as %+v", m.sentOpts)
+	m = ok(m)
+	sendNow(&m)
+	if lastOpts(&m).Colour == nil || lastOpts(&m).Mirek != 0 {
+		t.Fatalf("own colour sent as %+v", lastOpts(&m))
 	}
 }
 
@@ -1133,32 +1128,28 @@ func TestUndoRestoresDefaultWhite(t *testing.T) {
 	m.selected = 1
 	m.cursorActive, m.cursorSection, m.cursorIndex = true, secPreset, 0
 	m.activateCursor() // default preset
-	m.send()
-	mm, _ := m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	if !m.white {
 		t.Fatal("confirmed default preset should show as white")
 	}
 	m.pressKey("a") // another colour
-	m.send()
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.undo()
-	m.send()
-	if m.sentOpts.Mirek != defaultMirek || m.sentOpts.Colour != nil {
-		t.Fatalf("undo sent the default as %+v, want mirek %d", m.sentOpts, defaultMirek)
+	sendNow(&m)
+	if lastOpts(&m).Mirek != defaultMirek || lastOpts(&m).Colour != nil {
+		t.Fatalf("undo sent the default as %+v, want mirek %d", lastOpts(&m), defaultMirek)
 	}
 	// Off then undo: the deferred colour keeps its mode too.
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	m = ok(m)
 	m.edit(func() { m.setPower(false) })
-	m.send()
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.undo()
-	m.send()
-	if m.sentOpts.Mirek != defaultMirek || m.sentOpts.Off {
-		t.Fatalf("undo of Off sent %+v, want on with mirek %d", m.sentOpts, defaultMirek)
+	sendNow(&m)
+	if lastOpts(&m).Mirek != defaultMirek || lastOpts(&m).Off {
+		t.Fatalf("undo of Off sent %+v, want on with mirek %d", lastOpts(&m), defaultMirek)
 	}
 }
 
@@ -1176,22 +1167,46 @@ func TestReadOfDefaultTemperatureShowsTheDefaultExactly(t *testing.T) {
 	}
 	// Undo later sends it back as the temperature, brightness and all.
 	m.edit(func() { m.setHsl(120, 1, 0.5, false) })
-	m.send()
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	sendNow(&m)
+	m = ok(m)
 	m.undo()
-	m.send()
-	if m.sentOpts.Mirek != defaultMirek || m.sentOpts.Colour != nil {
-		t.Fatalf("undo sent %+v, want mirek %d", m.sentOpts, defaultMirek)
+	sendNow(&m)
+	if lastOpts(&m).Mirek != defaultMirek || lastOpts(&m).Colour != nil {
+		t.Fatalf("undo sent %+v, want mirek %d", lastOpts(&m), defaultMirek)
 	}
 	// An xy colour read afterwards ends the white mode.
-	mm, _ = m.Update(sentMsg{})
-	m = mm.(Model)
+	m = ok(m)
 	m.confirmedAt = time.Time{}
 	m.readCmd(true)
 	x, y := rgbToXY(hslToRGB(120, 1, 0.5))
 	mm, _ = m.Update(reading(&m, RoomState{On: true, Brightness: 40, X: x, Y: y, HasXY: true}, true))
 	if m = mm.(Model); m.white {
 		t.Fatal("an xy reading should end the white mode")
+	}
+}
+
+func TestFirstReadOfARoomReplacesThePlaceholder(t *testing.T) {
+	// On entering a room the old room's colour is shown until the read
+	// lands; a reading near its round trip is still this room's colour.
+	m := fresh()
+	m.observed = lights{hue: 106, sat: 1, light: 0.5, brightness: 38, on: true}
+	m.show()
+	m.switchRoom("Kitchen")
+	m.readCmd(true)
+	x, y := rgbToXY(hslToRGB(104, 1, 0.5))
+	mm, _ := m.Update(reading(&m, RoomState{On: true, Brightness: 38, X: x, Y: y, HasXY: true}, true))
+	m = mm.(Model)
+	if math.Abs(m.hue-roundTrip(lights{hue: 104, sat: 1, light: 0.5}).hue) > 0.01 {
+		t.Fatalf("placeholder kept: hue=%.1f", m.hue)
+	}
+}
+
+func TestNoBridgeEditsConfirmThemselves(t *testing.T) {
+	m := fresh()
+	m.bridge = nil // configuration present but unusable; the picker still works locally
+	m.setBrightness(40, false)
+	sendNow(&m)
+	if queued(&m) != 0 || !m.want.empty() || m.observed.brightness != 40 || m.pending != 0 {
+		t.Fatalf("edit without a bridge: queued=%d want=%+v observed=%+v", queued(&m), m.want, m.observed)
 	}
 }
