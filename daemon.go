@@ -23,6 +23,7 @@ const (
 	idleExit      = 10 * time.Minute // alone this long with nothing to send: leave
 	pollEvery     = 5 * time.Second  // power and brightness while a picker is open
 	pollFullEvery = 6                // every sixth poll fetches the colour too
+	staleAfter    = 2 * time.Second  // with no picker open, a reading this old is refreshed before a knob acts on it
 	eventBuffer   = 64
 )
 
@@ -34,12 +35,15 @@ type daemon struct {
 	last    []byte // the state last broadcast
 	exe     exeStamp
 
-	// Commands that arrived before the room was read, in order. A knob's
-	// "brightness +5" against a room never read would start from the
-	// engine's made-up default; they wait for the first reading, or for
-	// the read to fail, and then run as if they had just arrived.
-	waiting []clientMsg
-	holder  *client // the picker inside a begin/end bracket, whose going ends it
+	// Commands waiting for a reading of the room, in order. A knob's
+	// "brightness +5" or "toggle" acts on the room as it is, so against a
+	// room never read, or one nobody has had open for a while, it waits
+	// for a fresh reading (or the read to fail) and then runs; whatever
+	// arrives behind it waits too, so order holds.
+	waiting    []clientMsg
+	lastRead   time.Time     // when the shown room was last read
+	staleAfter time.Duration // a reading older than this, with no picker open, is refreshed first
+	holder     *client       // the picker inside a begin/end bracket, whose going ends it
 
 	readFn  readFunc  // the bridge's Read, or a test's
 	roomsFn roomsFunc // the bridge's Rooms, or a test's
@@ -51,7 +55,7 @@ type (
 )
 
 func newDaemon() *daemon {
-	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms}
+	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms, staleAfter: staleAfter}
 	d.exe = stampExe()
 	d.snd = newSender((*Bridge).Set, func(msg any) { d.events <- msg })
 	return d
@@ -170,6 +174,9 @@ func (d *daemon) run(activated bool) {
 			case clientGone:
 				d.onGone(ev.c)
 			default:
+				if r, ok := ev.(readMsg); ok && r.err == nil && r.room == d.eng.room {
+					d.lastRead = time.Now()
+				}
 				d.eng.handle(ev)
 				d.release()
 			}
@@ -212,9 +219,8 @@ func (d *daemon) run(activated bool) {
 	}
 }
 
-// onCommand applies a picker's command. open is answered with the state
-// whether or not it changed; everything else waits while the room's first
-// reading is out, so that it acts on the room as it is.
+// onCommand applies a picker's command, or queues it behind a reading of
+// the room (see waiting). open and close never wait.
 func (d *daemon) onCommand(c *client, cmd Command) {
 	if !d.clients[c] {
 		d.clients[c] = true
@@ -222,27 +228,61 @@ func (d *daemon) onCommand(c *client, cmd Command) {
 	switch cmd.Cmd {
 	case cmdOpen, cmdClose:
 	default:
-		if len(d.waiting) > 0 || d.unread() {
+		if len(d.waiting) > 0 || d.mustWait(cmd) {
 			d.waiting = append(d.waiting, clientMsg{c: c, cmd: cmd})
-			d.eng.readCmd(true) // in case nothing is asking
 			return
 		}
 	}
 	d.do(c, cmd)
 }
 
-// unread reports whether the room has a bridge but no reading yet.
-func (d *daemon) unread() bool { return d.eng.bridge != nil && d.eng.placeholder }
-
-// release runs the commands that waited for the room's reading, once it is
-// in or has failed. A failed read leaves them to act on what is known.
-func (d *daemon) release() {
-	if len(d.waiting) == 0 || (d.unread() && d.eng.readInFlight) {
-		return
+// mustWait reports whether a command needs a reading of the room first,
+// starting one if so: the room has never been read, or the command acts
+// on the room's current state and nobody has had it open to keep the
+// reading fresh.
+func (d *daemon) mustWait(cmd Command) bool {
+	if d.eng.bridge == nil {
+		return false
 	}
-	ws := d.waiting
-	d.waiting = nil
-	for _, w := range ws {
+	stale := !d.anyOpen() && time.Since(d.lastRead) > d.staleAfter
+	if !d.eng.placeholder && !(stale && dependsOnState(cmd)) {
+		return false
+	}
+	d.eng.readCmd(true)
+	return d.eng.readInFlight
+}
+
+// dependsOnState lists the commands whose effect is relative to what the
+// room shows now.
+func dependsOnState(cmd Command) bool {
+	switch cmd.Cmd {
+	case cmdToggle, cmdNudge, cmdGet:
+		return true
+	case cmdBrightness:
+		return cmd.Delta != 0
+	}
+	return false
+}
+
+func (d *daemon) anyOpen() bool {
+	for c := range d.clients {
+		if c.open {
+			return true
+		}
+	}
+	return false
+}
+
+// release runs the waiting commands once no reading is out: the one they
+// waited for landed or failed. It stops again if a command starts a
+// reading (a room change), so the ones behind it see that room.
+func (d *daemon) release() {
+	for len(d.waiting) > 0 {
+		if d.eng.bridge != nil && d.eng.readInFlight {
+			return
+		}
+		w := d.waiting[0]
+		d.waiting = d.waiting[1:]
 		if d.clients[w.c] {
 			d.do(w.c, w.cmd)
 		} else {

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"net"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +30,7 @@ func startDaemonForTest(t *testing.T, fake *fakeBridge) string {
 	d := newDaemon()
 	d.snd = newSender(func(*Bridge, context.Context, string, SetOpts) error { return nil }, func(msg any) { d.events <- msg })
 	d.snd.spacing, d.snd.retryDelay = 0, 0
+	d.staleAfter = 100 * time.Millisecond
 	if fake != nil {
 		d.readFn = fake.read
 		d.roomsFn = func(*Bridge, context.Context) ([]string, error) { return []string{"Basement", "Kitchen"}, nil }
@@ -44,15 +48,75 @@ func startDaemonForTest(t *testing.T, fake *fakeBridge) string {
 	return path
 }
 
-// fakeBridge answers reads with a fixed room after a delay.
+// fakeBridge answers reads after a delay: with st, or per room from rooms.
 type fakeBridge struct {
+	mu    sync.Mutex
 	st    RoomState
+	rooms map[string]RoomState
 	delay time.Duration
 }
 
-func (f *fakeBridge) read(*Bridge, context.Context, string, bool) (RoomState, error) {
+func (f *fakeBridge) read(_ *Bridge, _ context.Context, room string, _ bool) (RoomState, error) {
 	time.Sleep(f.delay)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st, ok := f.rooms[room]; ok {
+		return st, nil
+	}
 	return f.st, nil
+}
+
+func (f *fakeBridge) set(st RoomState) {
+	f.mu.Lock()
+	f.st = st
+	f.mu.Unlock()
+}
+
+func TestKnobCommandsRefreshAStaleRoom(t *testing.T) {
+	// Nobody has the room open, so nothing polls it; a toggle or a step
+	// from a knob reads the room first rather than trusting an old reading.
+	fake := &fakeBridge{st: RoomState{On: true, Brightness: 40}, delay: 50 * time.Millisecond}
+	path := startDaemonForTest(t, fake)
+	if st, _ := control(path, Command{Cmd: cmdGet}); st.Brightness != 40 {
+		t.Fatalf("first reading: %+v", st.Brightness)
+	}
+	fake.set(RoomState{On: false, Brightness: 70}) // another controller turned the room off
+	time.Sleep(150 * time.Millisecond)             // past the test daemon's staleAfter
+	st, err := control(path, Command{Cmd: cmdToggle})
+	if err != nil || !st.On {
+		t.Fatalf("toggle on a stale reading: %v on=%v", err, st.On)
+	}
+	fake.set(RoomState{On: true, Brightness: 70})
+	time.Sleep(150 * time.Millisecond)
+	if st, _ := control(path, Command{Cmd: cmdBrightness, Delta: 5}); st.Brightness != 75 {
+		t.Fatalf("step on a stale reading: %d", st.Brightness)
+	}
+}
+
+func TestQueuedCommandsSeeTheRoomChangedBeforeThem(t *testing.T) {
+	// room Kitchen and brightness +5 arrive before the first reading: the
+	// step must wait for Kitchen's reading, not run against Basement's.
+	fake := &fakeBridge{rooms: map[string]RoomState{"Basement": {On: true, Brightness: 40}, "Kitchen": {On: true, Brightness: 80}}, delay: 200 * time.Millisecond}
+	path := startDaemonForTest(t, fake)
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Write(encode(Command{Cmd: cmdRoom, Room: "Kitchen"}))
+	c.Write(encode(Command{Cmd: cmdBrightness, Delta: 5}))
+	c.Write(encode(Command{Cmd: cmdGet, ID: 7}))
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	sc := bufio.NewScanner(c)
+	for sc.Scan() {
+		var st State
+		if json.Unmarshal(sc.Bytes(), &st) == nil && st.Reply == 7 {
+			if st.Room != "Kitchen" || st.Brightness != 85 {
+				t.Fatalf("after room change and step: room=%s brightness=%d", st.Room, st.Brightness)
+			}
+			return
+		}
+	}
+	t.Fatalf("no answer: %v", sc.Err())
 }
 
 func TestCommandsWaitForTheFirstReading(t *testing.T) {
