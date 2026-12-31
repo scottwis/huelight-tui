@@ -245,13 +245,18 @@ func (d *daemon) release() {
 	for _, w := range ws {
 		if d.clients[w.c] {
 			d.do(w.c, w.cmd)
+		} else {
+			d.eng.apply(w.cmd) // the asker left; what it asked still happens
 		}
 	}
 }
 
-// onGone forgets a picker, and ends the drag it was inside.
+// onGone forgets a picker, and ends the drag it was inside. A connection
+// that never sent a command is not in clients but still has a writer to
+// let go of.
 func (d *daemon) onGone(c *client) {
 	if !d.clients[c] {
+		close(c.out)
 		return
 	}
 	delete(d.clients, c)
@@ -278,7 +283,9 @@ func (d *daemon) do(c *client, cmd Command) {
 	case cmdClose:
 		c.open = false
 	case cmdGet:
-		c.send(encode(d.eng.state()))
+		st := d.eng.state()
+		st.Reply = cmd.ID
+		c.send(encode(st))
 	default:
 		switch cmd.Cmd {
 		case cmdBegin:

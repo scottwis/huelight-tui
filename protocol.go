@@ -26,6 +26,7 @@ func socketPath() string {
 // by the commands that take them.
 type Command struct {
 	Cmd        string  `json:"cmd"`
+	ID         int     `json:"id,omitempty"`         // get: echoed as the answer's reply, to tell it from a broadcast
 	H          float64 `json:"h,omitempty"`          // hsl
 	S          float64 `json:"s,omitempty"`          // hsl
 	L          float64 `json:"l,omitempty"`          // hsl
@@ -82,11 +83,12 @@ type State struct {
 	Selected    int       `json:"selected"` // the slot whose preset shows; -1 for none
 	CanUndo     bool      `json:"canUndo"`
 	CanRedo     bool      `json:"canRedo"`
-	Reading     bool      `json:"reading"`     // the room's first read is out
-	Unreachable bool      `json:"unreachable"` // the bridge did not answer the last read or send
-	Status      string    `json:"status"`      // the last error, "" when all is well
-	Bridge      string    `json:"bridge"`      // "ok", "unpaired", or why the bridge could not be opened
-	Version     string    `json:"version"`     // the daemon's
+	Reading     bool      `json:"reading"`         // the room's first read is out
+	Unreachable bool      `json:"unreachable"`     // the bridge did not answer the last read or send
+	Status      string    `json:"status"`          // the last error, "" when all is well
+	Bridge      string    `json:"bridge"`          // "ok", "unpaired", or why the bridge could not be opened
+	Version     string    `json:"version"`         // the daemon's
+	Reply       int       `json:"reply,omitempty"` // the id of the get this answers; 0 for a broadcast
 }
 
 // Fields a nudge can move.

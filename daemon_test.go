@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -64,6 +65,33 @@ func TestCommandsWaitForTheFirstReading(t *testing.T) {
 	}
 	if len(st.Rooms) != 2 {
 		t.Fatalf("rooms not listed: %v", st.Rooms)
+	}
+	// The room list landing before the reading is a broadcast, not the
+	// answer: a ctl waits for its own answer.
+	path = startDaemonForTest(t, &fakeBridge{st: RoomState{On: true, Brightness: 40}, delay: 400 * time.Millisecond})
+	st, err = control(path, Command{Cmd: cmdBrightness, Delta: 5})
+	if err != nil || st.Brightness != 45 || st.Reply == 0 {
+		t.Fatalf("ctl took a broadcast for its answer: %v %+v", err, st)
+	}
+}
+
+func TestSilentConnectionsAreLetGo(t *testing.T) {
+	path := startDaemonForTest(t, nil)
+	for i := 0; i < 20; i++ {
+		c, err := net.DialTimeout("unix", path, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close() // like listen()'s probe: connects, says nothing
+	}
+	before := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		c, _ := net.DialTimeout("unix", path, time.Second)
+		c.Close()
+	}
+	time.Sleep(200 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > before+4 {
+		t.Fatalf("silent connections leak goroutines: %d -> %d", before, after)
 	}
 }
 

@@ -105,13 +105,15 @@ func control(path string, c Command) (State, error) {
 		}
 	}
 	defer k.Close()
-	k.SetDeadline(time.Now().Add(5 * time.Second))
+	k.SetDeadline(time.Now().Add(10 * time.Second))
 	if c.Cmd != cmdGet {
 		if _, err := k.Write(encode(c)); err != nil {
 			return State{}, err
 		}
 	}
-	if _, err := k.Write(encode(Command{Cmd: cmdGet})); err != nil {
+	// The answer carries this id; states broadcast meanwhile do not.
+	const id = 1
+	if _, err := k.Write(encode(Command{Cmd: cmdGet, ID: id})); err != nil {
 		return State{}, err
 	}
 	sc := bufio.NewScanner(k)
@@ -127,7 +129,7 @@ func control(path string, c Command) (State, error) {
 		if reply.Error != "" {
 			return State{}, errorString(reply.Error)
 		}
-		if reply.Presets != nil {
+		if reply.Reply == id {
 			return reply.State, nil
 		}
 	}
