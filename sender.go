@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 // The sender owns writes to the bridge. The model hands it room edits and
@@ -49,7 +47,7 @@ type setFunc func(b *Bridge, ctx context.Context, room string, o SetOpts) error
 // the program's update loop must stay free to take the results.
 type sender struct {
 	set        setFunc
-	emit       func(tea.Msg)
+	emit       func(any)
 	spacing    time.Duration
 	retryDelay time.Duration
 
@@ -59,7 +57,7 @@ type sender struct {
 	wake   chan struct{} // a nudge that the queue has something
 }
 
-func newSender(set setFunc, emit func(tea.Msg)) *sender {
+func newSender(set setFunc, emit func(any)) *sender {
 	return &sender{set: set, emit: emit, spacing: sendSpacing, retryDelay: sendRetryDelay, wake: make(chan struct{}, 1)}
 }
 

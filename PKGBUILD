@@ -7,7 +7,7 @@
 pkgname=huelight
 pkgver="${PKGVER:-0.0.0}"
 pkgrel="${PKGREL:-1}"
-pkgdesc="Terminal colour picker for Philips Hue rooms, the twin of the scott.huelight Omarchy panel"
+pkgdesc="Philips Hue room controller: a daemon that owns the lights, a terminal picker and a ctl command"
 arch=('x86_64' 'aarch64')
 url="https://github.com/scottwis/huelight"
 makedepends=('go')
@@ -45,4 +45,5 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 huelight -t "$pkgdir/usr/bin"
+  install -Dm644 systemd/huelight.socket systemd/huelight.service -t "$pkgdir/usr/lib/systemd/user"
 }

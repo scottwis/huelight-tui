@@ -1,12 +1,17 @@
-// huelight is a terminal colour picker for Philips Hue rooms: the twin of
-// the scott.huelight shell panel, sharing its presets, keys, room and undo
-// history through ~/.local/state/scott.huelight/presets.json.
+// huelight is a colour picker for Philips Hue rooms. It is two things in
+// one binary: a daemon that owns the lights (`huelight serve`, started by
+// systemd on the first connection to its socket), and the pickers that
+// drive it: this terminal picker, `huelight ctl` for scripts and knobs, and
+// the scott.huelight shell panel from its own package. The daemon keeps
+// presets, keys, the room and the undo history in
+// ~/.local/state/scott.huelight/presets.json, so every picker shows one
+// state.
 //
 // On a machine with no OpenHue configuration the picker starts with a setup
 // screen: it finds the bridge on the network (or takes its address), waits
 // for the link button and writes the key to the OpenHue CLI's configuration
-// file, so the CLI, the knob scripts and the shell panel are set up by the
-// same step. -setup brings that screen back to pair again.
+// file, so the CLI and the daemon are set up by the same step. -setup brings
+// that screen back to pair again.
 //
 // Keys: arrows walk the room, sliders, power buttons and preset slots
 // (Shift+Left/Right nudges a slider by ten; Shift+arrows move a preset).
@@ -49,24 +54,52 @@ func resolveVersion(ldflag string, info *debug.BuildInfo, ok bool) string {
 	return ldflag
 }
 
+func init() {
+	info, ok := debug.ReadBuildInfo()
+	version = resolveVersion(version, info, ok)
+}
+
+const usage = `usage: huelight [-room <name>] [-setup]   the terminal picker
+       huelight serve                      the daemon (systemd starts it)
+       huelight ctl <command> [args]       one command to the daemon; prints the state
+       huelight -version
+
+ctl commands: get, hsl <h> <s> <l>, brightness <1-100>|+<n>|-<n>, power on|off,
+  toggle, preset|store|clear <slot>, move <from> <to>, key <slot> [<key>],
+  undo, redo, room <name>, begin, end, reconnect
+`
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "serve":
+			if err := serve(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "ctl":
+			os.Exit(ctl(os.Args[2:]))
+		case "help", "-h", "--help":
+			fmt.Print(usage)
+			return
+		}
+	}
 	room := flag.String("room", "", "Hue room to control (default: the room the picker last used)")
 	setup := flag.Bool("setup", false, "pair with a bridge again, even if one is configured")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
 	if *showVersion {
-		info, ok := debug.ReadBuildInfo()
-		fmt.Println("huelight " + resolveVersion(version, info, ok))
+		fmt.Println("huelight " + version)
 		return
 	}
 	bg := terminalBackground()
 	m := newModel(*room, bg, *setup)
-	// The sender owns bridge writes and reports back through the program;
-	// p exists only after the model does, so it is bound late.
+	// The connection reports through the program; p exists only after the
+	// model does, so it is bound late.
 	var p *tea.Program
-	s := newSender((*Bridge).Set, func(msg tea.Msg) { p.Send(msg) })
-	m.out = s
-	go s.run()
+	m.link = dial(socketPath(), func(msg tea.Msg) { p.Send(msg) })
 	p = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
 	_, err := p.Run()
 	os.Stdout.WriteString(pointerSeq("")) // give the terminal its pointer back
@@ -74,6 +107,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// ctl sends one command and prints the state as JSON.
+func ctl(args []string) int {
+	c, err := parseCommand(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	st, err := control(socketPath(), c)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "huelight:", err)
+		return 1
+	}
+	os.Stdout.Write(encode(st))
+	return 0
 }
 
 // terminalBackground asks the terminal for its background, so the unfilled

@@ -1,0 +1,12 @@
+# The daemon's socket. systemd holds it from login and starts the daemon on
+# the first connection; the daemon leaves when it has been alone for a while
+# and comes back the same way, so a package upgrade takes effect on its own.
+[Unit]
+Description=huelight daemon socket
+
+[Socket]
+ListenStream=%t/huelight.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

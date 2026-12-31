@@ -65,7 +65,7 @@ const (
 
 var sliderLabelRows = [4]int{ySliders, ySliders + 2, ySliders + 4, ySliders + 7}
 
-func (m *Model) roomLabel() string { return "▾ " + m.room }
+func (m *Model) roomLabel() string { return "▾ " + m.st.Room }
 
 func powerLabels() [2]string { return [2]string{" \U000F06E8 On ", " \U000F0E4F Off "} }
 
@@ -83,13 +83,13 @@ func (m *Model) layout() layout {
 	onW := ansi.StringWidth(labels[0]) + 2
 	L.power[1] = rect{contentW - offW, yPower, offW, 1}
 	L.power[0] = rect{contentW - offW - 1 - onW, yPower, onW, 1}
-	rows := (len(m.presets) + presetColumns - 1) / presetColumns
-	for i := range m.presets {
+	rows := (len(m.st.Presets) + presetColumns - 1) / presetColumns
+	for i := range m.st.Presets {
 		r, c := i/presetColumns, i%presetColumns
 		L.slots = append(L.slots, rect{c * (slotW + 1), yGrid + r*(slotH+1), slotW, slotH})
 	}
 	L.status = yGrid + rows*(slotH+1)
-	L.roomList = rect{0, 1, listW, len(m.rooms) + 2}
+	L.roomList = rect{0, 1, listW, len(m.st.Rooms) + 2}
 	L.lines = L.status + 1
 	return L
 }
@@ -169,9 +169,9 @@ func (m *Model) presetLevel(p *Preset) int {
 // ---- Pieces ----
 
 func (m *Model) fieldLines() []string {
-	cur := hslToRGB(m.hue, m.sat, m.light)
-	cx := int(math.Round(m.sat * (fieldW - 1)))
-	chalf := int(math.Round((1 - m.light) * float64(2*fieldH-1)))
+	cur := hslToRGB(m.st.Hue, m.st.Sat, m.st.Light)
+	cx := int(math.Round(m.st.Sat * (fieldW - 1)))
+	chalf := int(math.Round((1 - m.st.Light) * float64(2*fieldH-1)))
 	cy := chalf / 2
 	mark := RGB{1, 1, 1}
 	if luminance(cur) > 0.5 {
@@ -184,7 +184,7 @@ func (m *Model) fieldLines() []string {
 		lb := 1 - float64(2*r+1)/float64(2*fieldH-1)
 		for x := 0; x < fieldW; x++ {
 			s := float64(x) / float64(fieldW-1)
-			top, bot := hslToRGB(m.hue, s, lt), hslToRGB(m.hue, s, lb)
+			top, bot := hslToRGB(m.st.Hue, s, lt), hslToRGB(m.st.Hue, s, lb)
 			if x == cx && r == cy {
 				b.WriteString(cell(mark, bot, "●"))
 			} else {
@@ -197,7 +197,7 @@ func (m *Model) fieldLines() []string {
 }
 
 func (m *Model) hueLines() []string {
-	hhalf := int(math.Round(m.hue / 360 * float64(2*fieldH-1)))
+	hhalf := int(math.Round(m.st.Hue / 360 * float64(2*fieldH-1)))
 	hy := hhalf / 2
 	lines := make([]string, fieldH)
 	for r := 0; r < fieldH; r++ {
@@ -221,17 +221,17 @@ func (m *Model) sliderLines(i int) (label, track string) {
 	var frac float64
 	switch i {
 	case 0:
-		value = fmt.Sprintf("%d°", int(math.Round(m.hue)))
-		frac = m.hue / 360
+		value = fmt.Sprintf("%d°", int(math.Round(m.st.Hue)))
+		frac = m.st.Hue / 360
 	case 1:
-		value = fmt.Sprintf("%d%%", int(math.Round(m.sat*100)))
-		frac = m.sat
+		value = fmt.Sprintf("%d%%", int(math.Round(m.st.Sat*100)))
+		frac = m.st.Sat
 	case 2:
-		value = fmt.Sprintf("%d%%", int(math.Round(m.light*100)))
-		frac = m.light
+		value = fmt.Sprintf("%d%%", int(math.Round(m.st.Light*100)))
+		frac = m.st.Light
 	default:
-		value = fmt.Sprintf("%d%%", m.brightness)
-		frac = float64(m.brightness) / 100
+		value = fmt.Sprintf("%d%%", m.st.Brightness)
+		frac = float64(m.st.Brightness) / 100
 	}
 	hasCursor := m.cursorActive && m.cursorSection == secSlider && m.cursorIndex == i
 	name := sDim.Render(names[i])
@@ -261,7 +261,7 @@ func (m *Model) powerButtons() [2]string {
 	labels := powerLabels()
 	var out [2]string
 	for i, l := range labels {
-		toggled := (i == 0) == m.on
+		toggled := (i == 0) == m.st.On
 		hasCursor := m.cursorActive && m.cursorSection == secPower && m.cursorIndex == i
 		body := sDim.Render(l)
 		if toggled {
@@ -300,7 +300,7 @@ func (m *Model) slotLines(i int, hot bool) []string {
 	case hot, hasCursor:
 		colour = accent
 		border = lipgloss.ThickBorder()
-	case i == m.selected:
+	case i == m.st.Selected:
 		colour = bright
 	case p == nil:
 		colour = faint
@@ -352,16 +352,16 @@ func (m Model) View() string {
 		roomStyle = sAccent
 	}
 	put(0, 0, " "+roomStyle.Render(m.roomLabel())+" ")
-	hex := strings.ToUpper(hexOf(hslToRGB(m.hue, m.sat, m.light)))
+	hex := strings.ToUpper(hexOf(hslToRGB(m.st.Hue, m.st.Sat, m.st.Light)))
 	readout := sDim.Render(hex)
 	switch {
-	case m.unreachable:
+	case m.st.Unreachable:
 		readout = sUrgent.Render("unreachable")
-	case m.reading:
+	case m.st.Reading:
 		readout = sDim.Render("reading…")
 	}
 	put(L.swatch.x-1-ansi.StringWidth(readout), 0, readout)
-	putLines(L.swatch.x, L.swatch.y, m.well(L.swatch.w, L.swatch.h, hslToRGB(m.hue, m.sat, m.light), m.brightness, ""))
+	putLines(L.swatch.x, L.swatch.y, m.well(L.swatch.w, L.swatch.h, hslToRGB(m.st.Hue, m.st.Sat, m.st.Light), m.st.Brightness, ""))
 
 	// Colour field and hue strip.
 	putLines(L.field.x, L.field.y, m.fieldLines())
@@ -400,7 +400,7 @@ func (m Model) View() string {
 	// The room list drops over whatever is below the room button.
 	if m.roomOpen {
 		var items []string
-		for i, r := range m.rooms {
+		for i, r := range m.st.Rooms {
 			line := padRight(" "+r, listW-2)
 			if i == m.roomIndex {
 				line = lipgloss.NewStyle().Reverse(true).Render(line)
@@ -420,25 +420,25 @@ func (m Model) View() string {
 func (m *Model) applyField(L layout, x, y int) {
 	s := clamp(float64(x-L.field.x)/float64(fieldW-1), 0, 1)
 	l := 1 - clamp((float64(y-L.field.y)*2+0.5)/float64(2*fieldH-1), 0, 1)
-	m.setHsl(m.hue, s, l, false)
+	m.setHsl(m.st.Hue, s, l)
 }
 
 func (m *Model) applyHueStrip(L layout, y int) {
 	h := clamp((float64(y-L.hueStrip.y)*2+0.5)/float64(2*fieldH-1), 0, 1) * 360
-	m.setHsl(h, m.sat, m.light, false)
+	m.setHsl(h, m.st.Sat, m.st.Light)
 }
 
 func (m *Model) applySlider(L layout, i, x int) {
 	frac := clamp(float64(x-L.tracks[i].x)/float64(trackW-1), 0, 1)
 	switch i {
 	case 0:
-		m.setHsl(frac*360, m.sat, m.light, false)
+		m.setHsl(frac*360, m.st.Sat, m.st.Light)
 	case 1:
-		m.setHsl(m.hue, frac, m.light, false)
+		m.setHsl(m.st.Hue, frac, m.st.Light)
 	case 2:
-		m.setHsl(m.hue, m.sat, frac, false)
+		m.setHsl(m.st.Hue, m.st.Sat, frac)
 	default:
-		m.setBrightness(int(math.Round(frac*99))+1, false)
+		m.setBrightness(int(math.Round(frac*99)) + 1)
 	}
 }
 
@@ -470,22 +470,19 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			for i, t := range L.tracks {
 				if t.has(x, y) || (L.tracks[i].y-1 == y) {
 					m.pointAt(secSlider, i)
-					m.beginEdit()
 					m.nudge(dir, msg.Shift)
-					return m, m.settleCmd()
+					return m, nil
 				}
 			}
 			if L.field.has(x, y) {
 				m.pointAt(secSlider, 2)
-				m.beginEdit()
 				m.nudge(dir, msg.Shift)
-				return m, m.settleCmd()
+				return m, nil
 			}
 			if L.hueStrip.has(x, y) {
 				m.pointAt(secSlider, 0)
-				m.beginEdit()
 				m.nudge(dir, msg.Shift)
-				return m, m.settleCmd()
+				return m, nil
 			}
 			return m, nil
 		}
@@ -497,8 +494,8 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.roomOpen = false
 			if L.roomList.has(x, y) {
 				idx := y - L.roomList.y - 1
-				if idx >= 0 && idx < len(m.rooms) {
-					return m, m.setRoom(m.rooms[idx])
+				if idx >= 0 && idx < len(m.st.Rooms) {
+					m.setRoom(m.st.Rooms[idx])
 				}
 			}
 			return m, nil
@@ -510,18 +507,18 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case L.swatch.has(x, y):
 			m.drag, m.dragFromX, m.dragFromY, m.dragMoved = dragSwatch, x, y, false
 		case L.field.has(x, y):
-			m.beginEdit()
+			m.send(Command{Cmd: cmdBegin}) // the drag is one undo step, however long it pauses
 			m.fieldDrag = true
 			m.applyField(L, x, y)
 		case L.hueStrip.has(x, y):
-			m.beginEdit()
+			m.send(Command{Cmd: cmdBegin})
 			m.hueDrag = true
 			m.applyHueStrip(L, y)
 		default:
 			for i, t := range L.tracks {
 				if t.has(x, y) {
 					m.pointAt(secSlider, i)
-					m.beginEdit()
+					m.send(Command{Cmd: cmdBegin})
 					m.sliderDrag = i
 					m.applySlider(L, i, x)
 				}
@@ -529,8 +526,7 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			for i, p := range L.power {
 				if p.has(x, y) {
 					m.pointAt(secPower, i)
-					on := i == 0
-					m.edit(func() { m.setPower(on) })
+					m.setPower(i == 0)
 				}
 			}
 			if i := m.slotUnder(L, x, y); i >= 0 {
@@ -575,7 +571,7 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case tea.MouseActionRelease:
 		if m.fieldDrag || m.hueDrag || m.sliderDrag >= 0 {
 			m.fieldDrag, m.hueDrag, m.sliderDrag = false, false, -1
-			m.endEdit()
+			m.send(Command{Cmd: cmdEnd})
 		}
 		if m.drag != dragNone {
 			target := m.slotUnder(L, x, y)
@@ -589,8 +585,8 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				switch {
 				case m.dragMoved && target > 0 && target != from:
 					m.movePreset(from, target)
-				case (!m.dragMoved || target == from) && (m.selected != from || !m.on):
-					m.edit(func() { m.applyPreset(from) })
+				case !m.dragMoved || target == from:
+					m.applyPreset(from) // the daemon ignores the preset already showing
 				}
 			}
 			m.drag, m.dragMoved, m.hoverSlot = dragNone, false, -1
@@ -607,7 +603,7 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 func (m Model) dragColour() (RGB, bool) {
 	switch m.drag {
 	case dragSwatch:
-		return hslToRGB(m.hue, m.sat, m.light), true
+		return hslToRGB(m.st.Hue, m.st.Sat, m.st.Light), true
 	case dragPreset:
 		if p := m.presetAt(m.dragIndex); p != nil {
 			return hslToRGB(p.H, p.S, p.L), true
