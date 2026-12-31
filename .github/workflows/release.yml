@@ -15,6 +15,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Secrets cannot be tested in `if:`; a job-level env var can be. Empty
+      # when the secret is absent, and the dispatch step is skipped.
+      PACKAGES_DISPATCH_TOKEN: ${{ secrets.PACKAGES_DISPATCH_TOKEN }}
     # The runner is Ubuntu; makepkg and the Arch Go toolchain live in this image.
     container: archlinux:base-devel
     steps:
@@ -47,3 +51,13 @@ jobs:
           gh release create "v$VERSION" dist/*.pkg.tar.* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "huelight $VERSION" --generate-notes
+      - name: Notify the package repository
+        # Asks scottwis/packages to rebuild its pacman repo from this release.
+        if: env.PACKAGES_DISPATCH_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ env.PACKAGES_DISPATCH_TOKEN }}
+        run: |
+          gh api -X POST repos/scottwis/packages/dispatches \
+            -f event_type=publish \
+            -f "client_payload[repository]=$GITHUB_REPOSITORY" \
+            -f "client_payload[tag]=v$VERSION"
