@@ -51,7 +51,8 @@ type Model struct {
 	cursorIndex   int
 
 	// A preset just moved: when the next state arrives the cursor goes to
-	// where it landed, which a collapsed row may have shifted.
+	// where it landed, which a collapsed row may have shifted. Until then
+	// another move would be computed from the old grid, so it waits.
 	follow   *Preset
 	followAt int
 
@@ -287,7 +288,7 @@ func (m *Model) powerIndex() int {
 }
 
 func (m *Model) shiftPreset(dx, dy int) {
-	if !m.cursorActive || m.cursorSection != secPreset {
+	if !m.cursorActive || m.cursorSection != secPreset || m.follow != nil {
 		return
 	}
 	from := m.cursorIndex

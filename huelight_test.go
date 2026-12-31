@@ -251,6 +251,27 @@ func TestRepeatedArrowsBeforeAnAnswerAddUp(t *testing.T) {
 	}
 }
 
+func TestASecondShiftWaitsForTheFirstToLand(t *testing.T) {
+	// Two Shift+Right presses before the daemon answers: the second would
+	// be computed from the old grid (and swap the preset back), so it is
+	// dropped; one after the answer moves on.
+	p := newPicker(t)
+	p.e.presets = normalizePresets([]*Preset{nil, {H: 100, S: 1, L: 0.5}, {H: 200, S: 1, L: 0.5}})
+	p.sync()
+	p.m.cursorActive, p.m.cursorSection, p.m.cursorIndex = true, secPreset, 1
+	p.do(func(m *Model) {
+		m.shiftPreset(1, 0)
+		m.shiftPreset(1, 0)
+	})
+	if p.m.cursorIndex != 2 || p.m.presetAt(2).H != 100 || p.m.presetAt(1).H != 200 {
+		t.Fatalf("after two quick shifts: cursor=%d slot1=%v slot2=%v", p.m.cursorIndex, p.m.presetAt(1), p.m.presetAt(2))
+	}
+	p.do(func(m *Model) { m.shiftPreset(1, 0) })
+	if p.m.cursorIndex != 3 || p.m.presetAt(3).H != 100 {
+		t.Fatalf("a shift after the answer should move on: cursor=%d slot3=%v", p.m.cursorIndex, p.m.presetAt(3))
+	}
+}
+
 func TestShiftPresetCursorFollowsRowCollapse(t *testing.T) {
 	p := newPicker(t)
 	ps := make([]*Preset, 18)

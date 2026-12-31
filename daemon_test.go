@@ -153,9 +153,11 @@ func TestKnobCommandsRefreshAStaleRoom(t *testing.T) {
 	if st, _ := control(path, Command{Cmd: cmdBrightness, Delta: 5}); st.Brightness != 75 {
 		t.Fatalf("step on a stale reading: %d", st.Brightness)
 	}
-	// A store saves the room as it is now, not as it was last seen.
+	// A store saves the room as it is now, not as it was last seen. (A
+	// reading inside the settle window after our own send is discarded,
+	// so wait that out first.)
 	fake.set(RoomState{On: true, Brightness: 20})
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(settleAfterSend + 200*time.Millisecond)
 	if st, _ := control(path, Command{Cmd: cmdStore, Slot: 2}); st.Presets[2] == nil || *st.Presets[2].B != 20 {
 		t.Fatalf("store on a stale reading: %+v", st.Presets[2])
 	}
