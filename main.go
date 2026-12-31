@@ -61,7 +61,13 @@ func main() {
 	}
 	bg := terminalBackground()
 	m := newModel(*room, bg, *setup)
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
+	// The sender owns bridge writes and reports back through the program;
+	// p exists only after the model does, so it is bound late.
+	var p *tea.Program
+	s := newSender((*Bridge).Set, func(msg tea.Msg) { p.Send(msg) })
+	m.out = s
+	go s.run()
+	p = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
 	_, err := p.Run()
 	os.Stdout.WriteString(pointerSeq("")) // give the terminal its pointer back
 	if err != nil {

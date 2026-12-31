@@ -76,25 +76,24 @@ type Model struct {
 	cursorSection section
 	cursorIndex   int
 
-	editGen      int     // bumped by every edit; a send that completes with it unchanged has confirmed all of want
-	sent         partial // what the in-flight send carries
-	sentGen      int     // editGen when it was sent
-	sentRoom     string
-	inFlight     bool
-	sendQueued   bool
-	sendSeq      int
+	// Sends. An edit bumps editGen and asks for the debounce; when it runs
+	// out, want goes to the sender as one roomEdit stamped with editGen and
+	// the model forgets it until the sentMsg comes back. The sender orders,
+	// merges, paces and retries; nothing here tracks what it is doing.
+	out       outbox
+	editGen   int  // bumped by every edit
+	pushedGen int  // editGen last handed to the sender; a sentMsg with it has confirmed all of want
+	needSend  bool // an edit since the last debounce was scheduled
+	pending   int  // edits handed over and not yet reported
+	quitting  bool // quit once pending is 0
+
 	writeGen     int       // bumped when a send completes; a read begun before that is stale
 	confirmedAt  time.Time // when the bridge last confirmed a send
 	wantFull     bool      // the next read fetches the colour too
+	placeholder  bool      // observed is the room left, until this room is read in full
 	readInFlight bool
 	readRetry    int
-	scheduledGen int        // editGen the debounce was last started for
-	sendRetries  int        // failed attempts at the current want
-	flush        tea.Cmd    // a send started by a room switch, picked up by Update
-	parting      []roomEdit // edits of rooms left while a send was in flight; sent in order when it ends
-	sentOpts     SetOpts    // what the in-flight send asks the bridge for
-	quitting     bool       // waiting for sends to finish before quitting
-	stateBad     bool       // the state file did not parse; back it up before the first save
+	stateBad     bool // the state file did not parse; back it up before the first save
 
 	drag          dragKind
 	dragIndex     int
@@ -119,9 +118,8 @@ type Model struct {
 type (
 	startMsg    struct{} // Init cannot change the model, so the first read starts here
 	tickMsg     time.Time
-	debounceMsg int
+	debounceMsg struct{} // the debounce after an edit ran out: hand want to the sender
 	settleMsg   int
-	sentMsg     struct{ err error }
 	rereadMsg   int // a dropped full read is tried again once sends settle
 	readMsg     struct {
 		room    string
@@ -154,6 +152,20 @@ type partial struct {
 
 func (p partial) empty() bool { return !p.colour && !p.bright && !p.power }
 
+// onto lays the set fields of p over q: a later edit over an earlier one.
+func (p partial) onto(q partial) partial {
+	if p.colour {
+		q.colour, q.hue, q.sat, q.light, q.white = true, p.hue, p.sat, p.light, p.white
+	}
+	if p.bright {
+		q.bright, q.brightness = true, p.brightness
+	}
+	if p.power {
+		q.power, q.on = true, p.on
+	}
+	return q
+}
+
 // without clears the fields q has set.
 func (p partial) without(q partial) partial {
 	p.colour = p.colour && !q.colour
@@ -163,19 +175,9 @@ func (p partial) without(q partial) partial {
 	return p
 }
 
-// unsent reports whether an edit has not been carried by a send yet. want
-// stays until the bridge confirms, so it alone does not say.
-func (m *Model) unsent() bool { return !m.want.empty() && m.editGen != m.sentGen }
-
-// pendingSend starts the debounce for an edit, once per edit: mouse motion
-// after it must not keep pushing the send back.
-func (m *Model) pendingSend() tea.Cmd {
-	if m.unsent() && m.scheduledGen != m.editGen {
-		m.scheduledGen = m.editGen
-		return m.scheduleSend()
-	}
-	return nil
-}
+// unsent reports whether an edit has not been handed to the sender yet.
+// want stays until the bridge confirms, so it alone does not say.
+func (m *Model) unsent() bool { return !m.want.empty() && m.editGen != m.pushedGen }
 
 // over lays the set fields of p over l.
 func (p partial) over(l lights) lights {
@@ -371,6 +373,7 @@ func (m *Model) show() {
 // edited records that want changed and shows it.
 func (m *Model) edited() {
 	m.editGen++
+	m.needSend = true
 	m.show()
 }
 
@@ -510,7 +513,7 @@ func (m *Model) afterHistory(roomChanged bool) tea.Cmd {
 		m.reading = true
 		return m.readCmd(true)
 	}
-	return m.scheduleSend()
+	return nil
 }
 
 func (m *Model) undo() tea.Cmd {
@@ -754,14 +757,12 @@ func (m *Model) pressKey(key string) bool {
 // before the program ends, so the lights match what the screen showed.
 func (m *Model) quit() tea.Cmd {
 	m.endEdit()
-	if m.inFlight {
-		// Let it finish; onSent then sends what is still unsent and quits.
+	m.push()
+	if m.pending > 0 {
+		// onSent quits once the bridge has everything.
 		m.quitting = true
 		m.status = "sending…"
 		return nil
-	}
-	if cmd := m.send(); cmd != nil {
-		return tea.Sequence(cmd, tea.Quit)
 	}
 	return tea.Quit
 }
@@ -950,33 +951,33 @@ func (m *Model) switchRoom(name string) {
 // send it may still have in flight. What is shown stays until the new room
 // is read, which the caller asks for.
 func (m *Model) enterRoom(name string) {
-	if m.unsent() {
-		// Edits still inside the debounce go to the room they were made in:
-		// now, or when the send already in flight ends.
-		if m.inFlight {
-			m.parting = append(m.parting, roomEdit{m.room, m.want})
-		} else {
-			m.flush = m.send()
-		}
-	}
+	m.push() // edits still inside the debounce go to the room they were made in
 	m.room = name
-	m.observed = m.want.over(m.observed)
+	m.observed = m.want.over(m.observed) // what to show until the room is read
+	m.placeholder = true
 	m.want = partial{}
 	m.editGen++
 	// confirmedAt is kept: it guards the bridge's lag after the last send,
 	// which a bounce back into that room must still respect.
-	m.sendQueued = false
-	m.sendRetries = 0
 	m.selected = -1
 	m.wantFull = true
 	m.show()
 }
 
-// roomEdit is a room's unsent edits, kept when the room is left during a
-// send.
-type roomEdit struct {
-	room string
-	want partial
+// presetNear is the saved preset a reading is of: its colour, or that
+// colour as the bridge's gamut gives it back; -1 if none.
+func (m *Model) presetNear(h, s, l float64) int {
+	for i := 1; i < len(m.presets); i++ {
+		p := m.presets[i]
+		if p == nil {
+			continue
+		}
+		c := lights{hue: p.H, sat: p.S, light: p.L}
+		if sameColour(h, s, l, c) || sameColour(h, s, l, roundTrip(c)) {
+			return i
+		}
+	}
+	return -1
 }
 
 // isDefaultMirek reports whether a light's colour temperature is the
@@ -987,70 +988,29 @@ func isDefaultMirek(mirek int) bool {
 
 // ---- Bridge I/O ----
 
-func (m *Model) scheduleSend() tea.Cmd { return m.scheduleSendAfter(120 * time.Millisecond) }
-
-func (m *Model) scheduleSendAfter(d time.Duration) tea.Cmd {
-	m.sendSeq++
-	seq := m.sendSeq
-	return tea.Tick(d, func(time.Time) tea.Msg { return debounceMsg(seq) })
+// scheduleSend runs the debounce after an edit; more edits inside it go
+// with it. The Update wrapper starts it once per edit, so pointer motion
+// cannot keep pushing the send back.
+func scheduleSend() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return debounceMsg{} })
 }
 
-const (
-	sendSpacing    = 250 * time.Millisecond // between consecutive sends
-	sendRetryDelay = 500 * time.Millisecond // before the one retry of a failed send
-)
-
-// send carries want to the bridge. want stays until the bridge confirms
-// it, so what is shown never falls back to the old state in between. Off
-// goes alone: colour and brightness with it would turn the lights back on,
-// so they stay in want for the next On.
-func (m *Model) send() tea.Cmd {
+// push hands want to the sender. want stays until the bridge confirms it,
+// so what is shown never falls back to the old state in between.
+func (m *Model) push() {
 	if !m.unsent() {
-		return nil
+		return
 	}
-	if m.bridge == nil {
+	m.pushedGen = m.editGen
+	if m.out == nil || m.bridge == nil {
+		// No bridge: the edit is its own confirmation.
 		m.observed = m.want.over(m.observed)
 		m.want = partial{}
 		m.show()
-		return nil
+		return
 	}
-	if m.inFlight {
-		m.sendQueued = true
-		return nil
-	}
-	m.sentGen = m.editGen
-	return m.sendTo(m.room, m.want)
-}
-
-// sendTo starts a send of w to a room. The caller records what it means
-// for want; for the room shown that is sentGen, for a room left nothing.
-func (m *Model) sendTo(room string, w partial) tea.Cmd {
-	o := SetOpts{}
-	carried := w
-	if w.power && !w.on {
-		o.Off = true
-		carried = partial{power: true}
-	} else {
-		if w.colour {
-			if w.white {
-				o.Mirek = defaultMirek
-			} else {
-				c := hslToRGB(w.hue, w.sat, w.light)
-				o.Colour = &c
-			}
-		}
-		if w.bright {
-			o.Brightness = w.brightness
-		}
-	}
-	m.sent, m.sentRoom, m.sentOpts = carried, room, o
-	m.inFlight = true
-	bridge := m.bridge
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		return sentMsg{err: bridge.Set(ctx, room, o)}
-	}
+	m.pending++
+	m.out.push(roomEdit{room: m.room, want: m.want, gen: m.editGen, via: m.bridge})
 }
 
 // readCmd reads the room. A full read asked for while another read is in
@@ -1126,10 +1086,10 @@ func (m *Model) settleCmd() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	mm, cmd := m.update(msg)
 	nm, ok := mm.(Model)
-	if ok && nm.flush != nil {
-		// A room switch inside a handler sent the old room's edits first.
-		cmd, nm.flush = tea.Batch(nm.flush, cmd), nil
-		return nm, cmd
+	if ok && nm.needSend {
+		// An edit happened in there: start its debounce, once.
+		nm.needSend = false
+		return nm, tea.Batch(cmd, scheduleSend())
 	}
 	return mm, cmd
 }
@@ -1144,10 +1104,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return m.onTick()
 	case debounceMsg:
-		if int(msg) != m.sendSeq {
-			return m, nil
-		}
-		return m, m.send()
+		m.push()
+		return m, nil
 	case settleMsg:
 		if int(msg) == m.nudgeSeq {
 			m.endEdit()
@@ -1199,24 +1157,17 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // has what was sent, so observed takes it, and want is clear unless an
 // edit came in meanwhile, in which case the queued send carries it all.
 func (m Model) onSent(msg sentMsg) (tea.Model, tea.Cmd) {
-	m.inFlight = false
+	m.pending--
 	m.unreachable = msg.err != nil
 	if msg.err != nil {
 		m.status = "bridge: " + msg.err.Error()
-		// The bridge did not take it. Nothing on it changed, so reads in
-		// flight stay current. With nothing edited since, try once more
-		// after a pause; then drop what was sent, so the display shows what
-		// the bridge has. An edit made since is carried by the queued send,
-		// and another room's edits are not touched.
-		if m.sentRoom == m.room && m.editGen == m.sentGen {
-			if m.sendRetries < 1 {
-				m.sendRetries++
-				m.editGen++ // unsent again
-				m.scheduledGen = m.editGen
-				return m, m.scheduleSendAfter(sendRetryDelay)
-			}
-			m.sendRetries = 0
-			m.want = m.want.without(m.sent)
+		// The bridge did not take it (nor its retry). Nothing on it changed,
+		// so reads in flight stay current. With nothing edited since, drop
+		// what was sent so the display shows what the bridge has; an edit
+		// made since is carried by its own push, and another room's edits
+		// are not touched.
+		if msg.room == m.room && m.editGen == msg.gen {
+			m.want = m.want.without(msg.carried)
 			m.show()
 			m.selected = m.findPreset(m.hue, m.sat, m.light) // the preset it tried is not on
 		}
@@ -1224,32 +1175,16 @@ func (m Model) onSent(msg sentMsg) (tea.Model, tea.Cmd) {
 		m.status = ""
 		m.writeGen++
 		m.confirmedAt = time.Now()
-		m.sendRetries = 0
-		if m.sentRoom == m.room {
-			m.observed = m.sent.over(m.observed)
-			if m.editGen == m.sentGen {
-				m.want = m.want.without(m.sent)
+		if msg.room == m.room {
+			m.observed = msg.carried.over(m.observed)
+			if m.editGen == msg.gen {
+				m.want = m.want.without(msg.carried)
 			}
 			m.show()
 		}
 	}
-	if len(m.parting) > 0 {
-		// A room left while a send was out still has edits to send.
-		e := m.parting[0]
-		m.parting = append([]roomEdit(nil), m.parting[1:]...)
-		return m, m.sendTo(e.room, e.want)
-	}
-	if m.quitting {
-		if m.unsent() {
-			return m, tea.Sequence(m.send(), tea.Quit)
-		}
+	if m.quitting && m.pending == 0 {
 		return m, tea.Quit
-	}
-	if m.sendQueued {
-		// Paced: the bridge rate-limits grouped-light writes.
-		m.sendQueued = false
-		m.scheduledGen = m.editGen
-		return m, m.scheduleSendAfter(sendSpacing)
 	}
 	return m, nil
 }
@@ -1295,11 +1230,18 @@ func (m Model) onRead(msg readMsg) (tea.Model, tea.Cmd) {
 			h, s, l := rgbToHSL(xyToRGB(msg.st.X, msg.st.Y, 1))
 			// The bridge's gamut moves a colour a little on the way back,
 			// so a reading that is just observed's own round trip is not a
-			// change; keeping observed exact stops the sliders drifting.
-			if m.observed.white || !sameColour(h, s, l, roundTrip(m.observed)) {
+			// change; keeping observed exact stops the sliders drifting. A
+			// placeholder from another room is no such thing.
+			if m.placeholder || m.observed.white || !sameColour(h, s, l, roundTrip(m.observed)) {
+				if i := m.presetNear(h, s, l); i > 0 {
+					// A reading that is a preset's own round trip is that preset.
+					p := m.presets[i]
+					h, s, l = p.H, p.S, p.L
+				}
 				m.observed.hue, m.observed.sat, m.observed.light, m.observed.white = h, s, l, false
 			}
 		}
+		m.placeholder = false
 		m.wantFull = false // the colour is current, or the room has none
 	}
 	before := lights{m.hue, m.sat, m.light, m.white, m.brightness, m.on}
@@ -1386,7 +1328,7 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			t = string(msg.Runes)
 		}
 		m.finishKeyAssign(t)
-		return m, m.scheduleSend()
+		return m, nil
 	}
 	switch k {
 	case ".":
@@ -1411,12 +1353,12 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.moveCursor(dx, dy, shift)
 		if m.cursorSection == secSlider && dx != 0 {
-			return m, tea.Batch(m.scheduleSend(), m.settleCmd())
+			return m, m.settleCmd()
 		}
 		return m, nil
 	case "enter", " ":
 		m.activateCursor()
-		return m, m.scheduleSend()
+		return m, nil
 	case "delete", "backspace":
 		m.deleteAtCursor()
 		return m, nil
@@ -1426,7 +1368,7 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !msg.Alt {
 		t := string(msg.Runes)
 		if allowedKey(t) && m.pressKey(t) {
-			return m, m.scheduleSend()
+			return m, nil
 		}
 	}
 	return m, nil

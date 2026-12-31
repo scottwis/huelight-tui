@@ -472,20 +472,20 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 					m.pointAt(secSlider, i)
 					m.beginEdit()
 					m.nudge(dir, msg.Shift)
-					return m, tea.Batch(m.pendingSend(), m.settleCmd())
+					return m, m.settleCmd()
 				}
 			}
 			if L.field.has(x, y) {
 				m.pointAt(secSlider, 2)
 				m.beginEdit()
 				m.nudge(dir, msg.Shift)
-				return m, tea.Batch(m.pendingSend(), m.settleCmd())
+				return m, m.settleCmd()
 			}
 			if L.hueStrip.has(x, y) {
 				m.pointAt(secSlider, 0)
 				m.beginEdit()
 				m.nudge(dir, msg.Shift)
-				return m, tea.Batch(m.pendingSend(), m.settleCmd())
+				return m, m.settleCmd()
 			}
 			return m, nil
 		}
@@ -596,7 +596,6 @@ func (m Model) onMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.drag, m.dragMoved, m.hoverSlot = dragNone, false, -1
 		}
 	}
-	cmds = append(cmds, m.pendingSend())
 	if want := m.wantPointer(L, x, y); want != m.pointer {
 		m.pointer = want
 		cmds = append(cmds, setPointer(want))
