@@ -5,8 +5,6 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type setCall struct {
@@ -26,7 +24,7 @@ func runSender(t *testing.T, fail int, edits ...roomEdit) ([]setCall, []sentMsg)
 			return errors.New("bridge away")
 		}
 		return nil
-	}, func(msg tea.Msg) { out = append(out, msg.(sentMsg)) })
+	}, func(msg any) { out = append(out, msg.(sentMsg)) })
 	s.spacing, s.retryDelay = 0, 0
 	for _, e := range edits {
 		s.push(e)
@@ -103,7 +101,7 @@ func TestSenderDefaultWhiteIsATemperature(t *testing.T) {
 func TestSenderPushNeverBlocks(t *testing.T) {
 	// The model pushes from the update loop, which must stay free to take
 	// results, so a push returns at once however many edits are waiting.
-	s := newSender(func(*Bridge, context.Context, string, SetOpts) error { return nil }, func(tea.Msg) {})
+	s := newSender(func(*Bridge, context.Context, string, SetOpts) error { return nil }, func(any) {})
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 10000; i++ {
