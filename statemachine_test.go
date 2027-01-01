@@ -50,7 +50,7 @@ func (r *recorder) fire(e *machine) {
 // fresh is a state machine for one room with a bridge, as newMachine leaves it
 // before the first read.
 func fresh() *machine {
-	e := &machine{h: &recorder{}, room: "Basement", bridge: &Bridge{}, selHint: -1, wantFull: true,
+	e := &machine{h: &recorder{}, room: "Basement", bridge: &Bridge{}, selHint: -1, wantFull: true, listening: true,
 		observed: lights{hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true}}
 	e.show()
 	return e
@@ -91,7 +91,7 @@ func result(e *machine, err error) {
 	ed := r.edits[0]
 	r.edits = r.edits[1:]
 	_, carried := toSet(ed.want)
-	e.handle(sentMsg{room: ed.room, carried: carried, gen: ed.gen, err: err})
+	e.handle(sentMsg{room: ed.room, carried: carried, gen: ed.gen, via: ed.via, err: err})
 }
 
 func ok(e *machine)     { result(e, nil) }
@@ -99,7 +99,7 @@ func failed(e *machine) { result(e, errors.New("timeout")) }
 
 // reading is what a read started now against e would return.
 func reading(e *machine, st RoomState, full bool) readMsg {
-	return readMsg{room: e.room, gen: e.writeGen, started: time.Now(), st: st, full: full}
+	return readMsg{b: e.bridge, room: e.room, gen: e.writeGen, started: time.Now(), st: st, full: full}
 }
 
 func shown(e *machine) lights {
@@ -285,7 +285,7 @@ func TestRoomReplyAndFullReadBookkeeping(t *testing.T) {
 		t.Fatalf("old room's send confirmed into the new room: %+v", e)
 	}
 	reads := len(rec(e).reads)
-	e.handle(readMsg{room: "Basement", gen: 0, started: time.Now(), st: warmWhite})
+	e.handle(readMsg{b: e.bridge, room: "Basement", gen: 0, started: time.Now(), st: warmWhite})
 	if len(rec(e).reads) != reads+1 || !e.readInFlight || rec(e).lastRead().room != "Kitchen" || e.observed.brightness == 40 {
 		t.Fatalf("old-room reply: reads=%+v inFlight=%v observed=%+v", rec(e).reads, e.readInFlight, e.observed)
 	}
@@ -471,7 +471,7 @@ func TestInterleavings(t *testing.T) {
 			// room, or the edit from before the room was left, it is gone and
 			// the picker shows what the bridge has (the status line says so).
 			dropped := !ok && (ed.room != e.room || ed.gen < sessionGen || e.editGen == ed.gen)
-			e.handle(sentMsg{room: ed.room, carried: carried, gen: ed.gen, err: err})
+			e.handle(sentMsg{room: ed.room, carried: carried, gen: ed.gen, via: ed.via, err: err})
 			if dropped {
 				want[ed.room] = &expect{}
 			}
@@ -486,7 +486,7 @@ func TestInterleavings(t *testing.T) {
 				x, y := rgbToXY(hslToRGB(l.hue, l.sat, l.light))
 				r.X, r.Y, r.HasXY = x, y, true
 			}
-			msg := readMsg{room: req.room, gen: req.gen, started: time.Now(), st: r, full: req.full}
+			msg := readMsg{b: e.bridge, room: req.room, gen: req.gen, started: time.Now(), st: r, full: req.full}
 			return &msg
 		}
 		startRead := func(full bool) {
@@ -1109,38 +1109,6 @@ func TestQuitWaitsForOutstandingSends(t *testing.T) {
 	}
 }
 
-func TestSaveStateKeepsThePanelsOtherRooms(t *testing.T) {
-	// The panel wrote Attic between two ticks; a save from here must not
-	// write the stale copy of Attic over it, and checkFile takes it too.
-	dir := t.TempDir()
-	e := fresh()
-	e.statePath = dir + "/p.json"
-	e.byRoom = map[string]RoomPresets{"Attic": {Presets: normalizePresets(nil)}}
-	e.saveState()
-	time.Sleep(10 * time.Millisecond)
-	fileSt, _ := loadStateFile(e.statePath)
-	fileSt.Rooms["Attic"] = RoomPresets{Presets: normalizePresets([]*Preset{nil, {H: 20, S: 1, L: 0.5}})}
-	fileSt.Rooms["Porch"] = RoomPresets{Presets: normalizePresets(nil)}
-	if err := saveStateFile(e.statePath, fileSt); err != nil {
-		t.Fatal(err)
-	}
-	e.saveState()
-	back, _ := loadStateFile(e.statePath)
-	if back.Rooms["Attic"].Presets[1] == nil || back.Rooms["Attic"].Presets[1].H != 20 || back.Rooms["Porch"].Presets == nil {
-		t.Fatalf("other rooms lost on save: %+v", back.Rooms)
-	}
-	// A panel change to the shown room is taken on the next tick.
-	time.Sleep(10 * time.Millisecond)
-	back.Rooms["Basement"] = RoomPresets{Presets: normalizePresets([]*Preset{nil, nil, {H: 99, S: 1, L: 0.5}})}
-	if err := saveStateFile(e.statePath, back); err != nil {
-		t.Fatal(err)
-	}
-	e.checkFile()
-	if e.presets[2] == nil || e.presets[2].H != 99 {
-		t.Fatalf("checkFile should take the panel's presets: %+v", e.presets)
-	}
-}
-
 func TestAPresetAppliedBeforeTheFirstReadStaysSelected(t *testing.T) {
 	// The room shows a placeholder while its first read is out; a preset
 	// applied or stored then is selected through the send and until the
@@ -1178,5 +1146,86 @@ func TestAPresetAppliedBeforeTheFirstReadStaysSelected(t *testing.T) {
 	ok(e)
 	if e.selected() != 0 {
 		t.Fatalf("default applied before the read: selected=%d", e.selected())
+	}
+}
+
+func TestSaveStateWritesWhatIsInMemory(t *testing.T) {
+	// The machine is the file's only writer: a save replaces the file with
+	// every room it knows, nothing is read back first.
+	dir := t.TempDir()
+	e := fresh()
+	e.statePath = dir + "/p.json"
+	e.byRoom = map[string]RoomPresets{"Attic": {Presets: normalizePresets([]*Preset{nil, {H: 20, S: 1, L: 0.5}})}}
+	e.presets = normalizePresets([]*Preset{nil, nil, {H: 99, S: 1, L: 0.5}})
+	e.saveState()
+	back, err := loadStateFile(e.statePath)
+	if err != nil || back.Room != "Basement" || back.Rooms["Attic"].Presets[1].H != 20 || back.Rooms["Basement"].Presets[2].H != 99 {
+		t.Fatalf("saved: %v %+v", err, back)
+	}
+}
+
+func TestIdleStopsReadsAndRetries(t *testing.T) {
+	// The last picker went while a full read was failing: the retry it
+	// scheduled must not read, nor may a poll, until a picker starts again.
+	e := fresh()
+	e.readCmd(true)
+	e.handle(readMsg{b: e.bridge, room: e.room, gen: e.writeGen, err: errors.New("down"), full: true})
+	if len(rec(e).timers) == 0 {
+		t.Fatal("a failed full read schedules a retry")
+	}
+	e.idle()
+	before := len(rec(e).reads)
+	e.handle(rereadMsg(e.readRetry))
+	e.poll(true)
+	if len(rec(e).reads) != before {
+		t.Fatalf("idle should stop reads: %d -> %d", before, len(rec(e).reads))
+	}
+	e.start()
+	if len(rec(e).reads) != before+1 {
+		t.Fatal("start should read again")
+	}
+}
+
+func TestAReadOfAReplacedBridgeIsIgnored(t *testing.T) {
+	// Pairing replaced the bridge while a read of the old one was out: its
+	// answer is not this bridge's, and the new bridge is read in full.
+	e := fresh()
+	old := e.bridge
+	e.readCmd(true)
+	e.useBridge(&Bridge{}, nil)
+	e.handle(readMsg{b: old, room: e.room, gen: e.writeGen, started: time.Now(), st: RoomState{On: true, Brightness: 7}, full: true})
+	if e.brightness == 7 || !e.wantFull {
+		t.Fatalf("the old bridge's read should be ignored: brightness=%d wantFull=%v", e.brightness, e.wantFull)
+	}
+	if !e.readCmd(true) || rec(e).lastRead().full != true {
+		t.Fatal("the new bridge should be read in full")
+	}
+}
+
+func TestARoomListOfAReplacedBridgeIsIgnored(t *testing.T) {
+	e := fresh()
+	e.rooms = []string{"Basement"}
+	old := e.bridge
+	e.useBridge(&Bridge{}, nil)
+	e.handle(roomsMsg{b: e.bridge, names: []string{"Basement", "Loft"}})
+	e.handle(roomsMsg{b: old, names: []string{"Shed"}}) // the old bridge answering late
+	if len(e.rooms) != 2 || e.rooms[1] != "Loft" {
+		t.Fatalf("the old bridge's rooms should be ignored: %v", e.rooms)
+	}
+}
+
+func TestASendToAReplacedBridgeConfirmsNothing(t *testing.T) {
+	// An edit went to the old bridge; pairing replaced it before the
+	// answer came. The new bridge has none of it: observed stays, the edit
+	// is dropped, and the answer is not a confirmation.
+	e := fresh()
+	e.setBrightness(40)
+	sendNow(e)
+	ed := rec(e).edits[len(rec(e).edits)-1]
+	gen := e.writeGen
+	e.useBridge(&Bridge{}, nil)
+	e.handle(sentMsg{room: ed.room, carried: ed.want, gen: ed.gen, via: ed.via})
+	if e.observed.brightness == 40 || e.writeGen != gen || e.pending != 0 || !e.want.empty() {
+		t.Fatalf("old bridge's answer: observed=%d writeGen=%d pending=%d want=%+v", e.observed.brightness, e.writeGen, e.pending, e.want)
 	}
 }

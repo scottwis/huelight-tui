@@ -206,6 +206,10 @@ func (m Model) finishSetup(key string) (tea.Model, tea.Cmd) {
 	}
 	m.setup = nil
 	m.note = "Paired; configuration saved in " + path
+	m.paired = true
+	if m.link == nil {
+		m.link = m.connect() // started with -setup: the daemon is reached only now
+	}
 	m.send(Command{Cmd: cmdReconnect})
 	return m, nil
 }

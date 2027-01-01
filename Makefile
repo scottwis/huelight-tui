@@ -7,7 +7,7 @@ GO      ?= go
 BIN     := huelight
 DIST    := dist
 ARCHES  := aarch64 x86_64
-SRC     := $(wildcard *.go) go.mod go.sum
+SRC     := $(wildcard *.go) go.mod go.sum $(wildcard systemd/*)
 
 # In GitHub Actions the version is MAJOR.MINOR.<run number>-<attempt>, and
 # the package carries it as is: pkgver MAJOR.MINOR.<run>, pkgrel <attempt>

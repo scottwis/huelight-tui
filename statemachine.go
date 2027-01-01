@@ -74,15 +74,12 @@ type machine struct {
 	debouncing bool // the debounce is running
 	pending    int  // edits handed over and not yet reported
 
-	// The shell panel writes the same file; its changes are taken on the
-	// next tick (checkFile), until it too drives this machine.
-	fileMod time.Time
-
 	writeGen     int       // bumped when a send completes; a read begun before that is stale
 	confirmedAt  time.Time // when the bridge last confirmed a send
 	wantFull     bool      // the next read fetches the colour too
 	placeholder  bool      // observed is the room left, until this room is read in full
 	readInFlight bool
+	listening    bool // a picker is connected: the room is read; idle stops reads until start
 	readRetry    int
 }
 
@@ -91,6 +88,7 @@ type (
 	settleMsg   int      // a lone slide settled: close its undo step
 	rereadMsg   int      // a dropped full read is tried again once sends settle
 	readMsg     struct {
+		b       *Bridge // the bridge read; one since replaced is ignored
 		room    string
 		gen     int       // writeGen when the read began
 		started time.Time // when it began
@@ -99,6 +97,7 @@ type (
 		full    bool
 	}
 	roomsMsg struct {
+		b     *Bridge // the bridge asked; one since replaced is ignored
 		names []string
 		err   error
 	}
@@ -212,35 +211,12 @@ func newMachine(h host, statePath, room string, pair bool) *machine {
 		e.switchRoom(room)
 	}
 	e.rooms = []string{e.room}
-	if fi, err := os.Stat(e.statePath); err == nil {
-		e.fileMod = fi.ModTime()
-	}
 	if pair {
 		e.unpaired = true
 	} else {
 		e.connect()
 	}
 	return e
-}
-
-// checkFile takes the panel's changes to the shared file, if it wrote
-// since this machine last read or wrote it.
-func (e *machine) checkFile() {
-	fi, err := os.Stat(e.statePath)
-	if err != nil || fi.ModTime().Equal(e.fileMod) {
-		return
-	}
-	e.fileMod = fi.ModTime()
-	st, err := loadStateFile(e.statePath)
-	if err != nil {
-		return
-	}
-	oldRoom := e.room
-	e.applyFile(st)
-	if e.room != oldRoom {
-		e.reading = true
-		e.readCmd(true)
-	}
 }
 
 // quit records an open edit step and sends what the debounce still
@@ -255,7 +231,15 @@ func (e *machine) quit() {
 // nothing: the room is read when a picker opens.
 func (e *machine) connect() {
 	b, err := newBridge()
+	e.useBridge(b, err)
+}
+
+// useBridge takes the bridge newBridge gave, or its error. A read of the
+// bridge replaced may still be out; its answer will be ignored, so it no
+// longer counts as in flight.
+func (e *machine) useBridge(b *Bridge, err error) {
 	e.bridge, e.bridgeErr, e.unpaired = nil, "", false
+	e.readInFlight = false
 	switch {
 	case errors.Is(err, errNoConfig):
 		e.unpaired = true
@@ -301,13 +285,21 @@ func (e *machine) refresh() {
 	e.start()
 }
 
-// start lists the rooms and reads the shown one.
+// start lists the rooms and reads the shown one, and keeps reading (polls
+// and retries) until idle.
 func (e *machine) start() {
+	e.listening = true
 	if e.bridge == nil {
 		return
 	}
 	e.h.rooms(e.bridge)
 	e.readCmd(true)
+}
+
+// idle is no picker being connected: nothing reads the bridge, retries
+// included, until start. Sends on their way still complete.
+func (e *machine) idle() {
+	e.listening = false
 }
 
 // poll is the periodic read while a picker is open; every sixth one
@@ -562,26 +554,13 @@ func (e *machine) redo() {
 	e.afterHistory(moved)
 }
 
-// saveState writes the file. The state machine is its only writer, so what is
+// saveState writes the file. The machine is its only writer, so what is
 // in memory is the whole truth and the file is simply replaced.
 func (e *machine) saveState() {
 	if e.stateBad {
 		// Never write over a file that did not parse; keep it beside.
 		_ = os.Rename(e.statePath, e.statePath+".bad-"+time.Now().Format("20060102-150405"))
 		e.stateBad = false
-	} else if fi, err := os.Stat(e.statePath); err == nil && !fi.ModTime().Equal(e.fileMod) {
-		// The panel wrote since this process last read the file: take its
-		// other rooms rather than writing stale ones over them.
-		if st, err := loadStateFile(e.statePath); err == nil {
-			if e.byRoom == nil {
-				e.byRoom = map[string]RoomPresets{}
-			}
-			for k, v := range st.Rooms {
-				if k != e.room {
-					e.byRoom[k] = v
-				}
-			}
-		}
 	}
 	rooms := map[string]RoomPresets{}
 	for k, v := range e.byRoom {
@@ -591,10 +570,6 @@ func (e *machine) saveState() {
 	st := StateFile{Room: e.room, Rooms: rooms, Undo: e.undoStack, Redo: e.redoStack}
 	if err := saveStateFile(e.statePath, st); err != nil {
 		e.status = "could not save presets: " + err.Error()
-		return
-	}
-	if fi, err := os.Stat(e.statePath); err == nil {
-		e.fileMod = fi.ModTime()
 	}
 }
 
@@ -844,7 +819,7 @@ func (e *machine) push() {
 // It reports whether a read was started.
 func (e *machine) readCmd(full bool) bool {
 	e.wantFull = e.wantFull || full
-	if e.bridge == nil || e.readInFlight {
+	if e.bridge == nil || e.readInFlight || !e.listening {
 		return false
 	}
 	e.readInFlight = true
@@ -903,6 +878,9 @@ func (e *machine) handle(msg any) {
 	case readMsg:
 		e.onRead(msg)
 	case roomsMsg:
+		if msg.b != e.bridge {
+			return // a bridge since replaced
+		}
 		if msg.err == nil && len(msg.names) > 0 {
 			e.rooms = msg.names
 			found := false
@@ -923,6 +901,16 @@ func (e *machine) handle(msg any) {
 // edit came in meanwhile, in which case the queued send carries it all.
 func (e *machine) onSent(msg sentMsg) {
 	e.pending--
+	if msg.via != e.bridge {
+		// Written to a bridge since replaced: this one has none of it. With
+		// nothing edited since, drop what was sent so the display shows
+		// what this bridge has once read.
+		if msg.room == e.room && e.editGen == msg.gen {
+			e.want = e.want.without(msg.carried)
+			e.show()
+		}
+		return
+	}
 	e.unreachable = msg.err != nil
 	if msg.err != nil {
 		e.status = "bridge: " + msg.err.Error()
@@ -953,6 +941,9 @@ func (e *machine) onSent(msg sentMsg) {
 // never take an edit away, and only when it describes the room as it is
 // now; what is shown follows through show().
 func (e *machine) onRead(msg readMsg) {
+	if msg.b != e.bridge {
+		return // a bridge since replaced; its read says nothing about this one
+	}
 	e.readInFlight = false
 	if msg.room != e.room {
 		// The picker moved on; read where it is now.

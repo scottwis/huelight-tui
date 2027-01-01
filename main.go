@@ -1,6 +1,10 @@
-// huelight is a terminal colour picker for Philips Hue rooms: the twin of
-// the scott.huelight shell panel, sharing its presets, keys, room and undo
-// history through ~/.local/state/scott.huelight/presets.json.
+// huelight controls Philips Hue rooms. `huelight serve` is the daemon
+// that owns them: it runs the state machine (statemachine.go) and talks
+// to the bridge; systemd holds its Unix socket and starts it on the first
+// connection. `huelight` is the terminal picker, a client of the daemon;
+// the scott.huelight shell panel is another. Presets, keys, room and undo
+// history live in ~/.local/state/scott.huelight/presets.json, which only
+// the daemon writes.
 //
 // On a machine with no OpenHue configuration the picker starts with a setup
 // screen: it finds the bridge on the network (or takes its address), waits
@@ -24,13 +28,11 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"os"
 	"runtime/debug"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/muesli/termenv"
@@ -51,10 +53,29 @@ func resolveVersion(ldflag string, info *debug.BuildInfo, ok bool) string {
 	return ldflag
 }
 
+const usage = `usage: huelight [-room <name>] [-setup]   the terminal picker
+       huelight serve                      the daemon (systemd starts it)
+       huelight -version
+`
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "serve":
+			if err := serve(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "help", "-h", "--help":
+			fmt.Print(usage)
+			return
+		}
+	}
 	room := flag.String("room", "", "Hue room to control (default: the room the picker last used)")
 	setup := flag.Bool("setup", false, "pair with a bridge again, even if one is configured")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
 	if *showVersion {
 		info, ok := debug.ReadBuildInfo()
@@ -62,56 +83,18 @@ func main() {
 		return
 	}
 	bg := terminalBackground()
-	// The state machine's I/O comes back through the program, which exists
-	// only after the model does: emit waits for ready before the first Send.
+	// The connection reports through the program; it is opened from Update,
+	// once the program runs.
 	var p *tea.Program
-	ready := make(chan struct{})
-	emit := func(msg tea.Msg) { <-ready; p.Send(msg) }
-	h := &teaHost{emit: emit, snd: newSender((*Bridge).Set, func(msg any) { emit(msg) })}
-	sm := newMachine(h, statePath(), *room, *setup)
-	m := newModel(sm, bg)
-	go h.snd.run()
+	connect := func() link { return dial(socketPath(), func(msg tea.Msg) { p.Send(msg) }) }
+	m := newModel(connect, *room, bg, *setup)
 	p = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
-	close(ready)
 	_, err := p.Run()
 	os.Stdout.WriteString(pointerSeq("")) // give the terminal its pointer back
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-// teaHost runs the state machine's I/O and timers for the terminal picker:
-// the sender takes the edits, reads run in goroutines, and everything
-// comes back as a message to the program.
-type teaHost struct {
-	emit func(tea.Msg)
-	snd  *sender
-}
-
-func (h *teaHost) push(e roomEdit) { h.snd.push(e) }
-
-func (h *teaHost) read(b *Bridge, room string, full bool, gen int) {
-	started := time.Now()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
-		defer cancel()
-		st, err := b.Read(ctx, room, full)
-		h.emit(readMsg{room: room, gen: gen, started: started, st: st, err: err, full: full})
-	}()
-}
-
-func (h *teaHost) rooms(b *Bridge) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
-		defer cancel()
-		names, err := b.Rooms(ctx)
-		h.emit(roomsMsg{names: names, err: err})
-	}()
-}
-
-func (h *teaHost) after(d time.Duration, msg any) {
-	time.AfterFunc(d, func() { h.emit(msg) })
 }
 
 // terminalBackground asks the terminal for its background, so the unfilled

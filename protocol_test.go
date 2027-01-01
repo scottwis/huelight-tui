@@ -62,8 +62,25 @@ func TestCommandsReachTheStateMachine(t *testing.T) {
 	if !e.on {
 		t.Fatal("power on")
 	}
+	run(Command{Cmd: cmdPower, Toggle: true, On: true}) // toggle wins over on
+	if e.on {
+		t.Fatal("toggle off")
+	}
+	run(Command{Cmd: cmdPower, Toggle: true})
+	if !e.on {
+		t.Fatal("toggle on")
+	}
 	run(Command{Cmd: cmdStore, Slot: 2})
 	run(Command{Cmd: cmdKey, Slot: 2, Key: "g"})
+	run(Command{Cmd: cmdHsl, H: 10, S: 1, L: 0.5})
+	run(Command{Cmd: cmdPress, Key: "g"})
+	if e.selected() != 2 {
+		t.Fatalf("pressing g should apply slot 2: selected %d", e.selected())
+	}
+	run(Command{Cmd: cmdPress, Key: "q"}) // no preset has it: nothing happens
+	if e.selected() != 2 {
+		t.Fatal("a key with no preset should do nothing")
+	}
 	if e.presets[2] == nil || e.presets[2].Key != "g" || *e.presets[2].B != 35 {
 		t.Fatalf("store/key: %+v", e.presets[2])
 	}
