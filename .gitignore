@@ -1,4 +1,4 @@
 huelight
 dist/
 .idea/
-*~
+*~*.pkg.tar.zst
