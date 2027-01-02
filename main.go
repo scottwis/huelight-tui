@@ -2,7 +2,8 @@
 // that owns them: it runs the state machine (statemachine.go) and talks
 // to the bridge; systemd holds its Unix socket and starts it on the first
 // connection. `huelight` is the terminal picker, a client of the daemon;
-// the scott.huelight shell panel is another. Presets, keys, room and undo
+// the scott.huelight shell panel is another, and `huelight knob` a third,
+// one click of a rotary knob per run (knob.go). Presets, keys, room and undo
 // history live in ~/.local/state/scott.huelight/presets.json, which only
 // the daemon writes.
 //
@@ -54,6 +55,7 @@ func resolveVersion(ldflag string, info *debug.BuildInfo, ok bool) string {
 }
 
 const usage = `usage: huelight [-room <name>] [-setup]   the terminal picker
+       huelight knob [-step <n>] up|down|toggle   one click of a knob; prints the level
        huelight serve                      the daemon (systemd starts it)
        huelight -version
 `
@@ -63,6 +65,12 @@ func main() {
 		switch os.Args[1] {
 		case "serve":
 			if err := serve(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "knob":
+			if err := knob(os.Args[2:], socketPath(), os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

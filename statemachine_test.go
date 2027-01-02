@@ -1071,6 +1071,46 @@ func TestNewMachineTakesTheRoomAndCanStayUnpaired(t *testing.T) {
 	}
 }
 
+func TestReadSaysTheRoomShownHasAnswered(t *testing.T) {
+	e := fresh()
+	e.rooms = []string{"Basement", "Kitchen"}
+	e.start()
+	if e.state().Read {
+		t.Fatal("a visit starts before its reading")
+	}
+	e.handle(reading(e, RoomState{On: true, Brightness: 40}, true))
+	if !e.state().Read {
+		t.Fatal("the reading landed")
+	}
+	// Another room: what is shown is the old room's placeholder until the
+	// new room answers, and read says so.
+	e.apply(Command{Cmd: cmdRoom, Room: "Kitchen"})
+	if e.state().Read {
+		t.Fatal("a room just entered has not answered")
+	}
+	e.handle(reading(e, RoomState{On: true, Brightness: 10}, true))
+	if st := e.state(); !st.Read || st.Brightness != 10 {
+		t.Fatalf("the new room's reading: %+v", st)
+	}
+	// Undo back to the first room: the same wait.
+	e.apply(Command{Cmd: cmdUndo})
+	if e.state().Read {
+		t.Fatal("the room undone into has not answered")
+	}
+	// A reading a send overtook is discarded, and does not count as an
+	// answer; a failed one does, so a knob can report the bridge.
+	stale := reading(e, RoomState{On: true, Brightness: 40}, true)
+	stale.gen = e.writeGen - 1
+	e.handle(stale)
+	if e.state().Read {
+		t.Fatal("a discarded reading is not an answer")
+	}
+	e.handle(readMsg{b: e.bridge, room: e.room, gen: e.writeGen, err: errors.New("down"), full: true})
+	if st := e.state(); !st.Read || !st.Unreachable {
+		t.Fatalf("a failed reading answers: %+v", st)
+	}
+}
+
 func TestStartReadsWithoutSayingReading(t *testing.T) {
 	// At startup the header shows the readout from the file while the
 	// first read is out; only a refresh after pairing says "reading".

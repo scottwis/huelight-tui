@@ -25,12 +25,23 @@ Or, once the repository is on GitHub, without a checkout:
 
 Keys and mouse are described at the top of `main.go`. Esc quits.
 
+## A knob
+
+`huelight knob up|down|toggle` is one click of a rotary knob (or a press of
+a volume key): it brightens or dims the daemon's room by `-step` percent,
+five by default, turning it on from off and off below the bottom, or
+toggles its power, and prints the level the room is then shown at, 0 for
+off, for an on-screen display to draw. Bind the keys the knob sends to it.
+Each click is a short-lived client, so the daemon keeps reading the room
+for half a minute after the last one leaves: a burst of clicks is one
+visit, and only the first waits for a fresh reading.
+
 ## First run
 
 With no OpenHue configuration the picker opens on a setup screen instead of
 the picker: it finds the bridge on the network (or takes its address), waits
 for the link button, and writes the key to the OpenHue CLI's configuration
-file, the one the CLI, the knob scripts and the shell panel read. `huelight
+file, which is where it opens the bridge from. `huelight
 -setup` brings the screen back to pair again.
 
 ## Versions

@@ -76,6 +76,7 @@ type State struct {
 	CanUndo     bool      `json:"canUndo"`
 	CanRedo     bool      `json:"canRedo"`
 	Reading     bool      `json:"reading"`     // the room's first read is out
+	Read        bool      `json:"read"`        // the room shown has answered a read since the visit began or the room changed
 	Unreachable bool      `json:"unreachable"` // the bridge did not answer the last read or send
 	Status      string    `json:"status"`      // the last error, "" when all is well
 	Bridge      string    `json:"bridge"`      // "ok", "unpaired", or why the bridge could not be opened
@@ -111,7 +112,7 @@ func (e *machine) state() State {
 		Hue: e.hue, Sat: e.sat, Light: e.light, White: e.white, Brightness: e.brightness, On: e.on,
 		Presets: ps, Selected: e.selected(),
 		CanUndo: len(e.undoStack) > 0, CanRedo: len(e.redoStack) > 0,
-		Reading: e.reading, Unreachable: e.unreachable, Status: e.status,
+		Reading: e.reading, Read: e.read, Unreachable: e.unreachable, Status: e.status,
 		Bridge: bridgeOK, Pending: e.pending > 0,
 		Pairing: e.pairing.phase, PairBridge: e.pairing.ip, PairNote: e.pairing.note,
 	}
