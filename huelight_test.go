@@ -355,22 +355,26 @@ func TestSetupFlow(t *testing.T) {
 		t.Fatalf("xdg path: %s", p)
 	}
 
-	// A daemon without a bridge puts the picker into setup.
+	// A daemon without a bridge puts the picker into setup and has it pair.
 	e := fresh()
 	e.bridge, e.unpaired = nil, true
 	e.statePath = t.TempDir() + "/p.json"
 	m := newModel(nil, "", RGB{}, false)
 	m.link = &loopback{e: e}
+	m.width, m.height = 80, 50
 	var mm tea.Model
-	var cmd tea.Cmd
-	mm, cmd = m.Update(stateMsg{st: e.state()})
+	mm, _ = m.Update(stateMsg{st: e.state()})
 	m = mm.(Model)
-	if m.setup == nil || cmd == nil {
-		t.Fatal("an unpaired daemon should start setup and discovery")
+	if m.setup == nil || e.pairing.phase != pairDiscovering {
+		t.Fatalf("an unpaired daemon should start setup and pairing: setup=%v pairing=%+v", m.setup != nil, e.pairing)
 	}
-	// Typing an address, Enter starts pairing, Esc stops it.
-	m.setup = &setupState{phase: setupEnterIP, message: msgNotFound}
-	mm = m
+	// Nothing answers: the screen asks for an address. Typing one and
+	// Enter pairs with it; Esc stops that.
+	e.handle(discoverMsg{seq: e.pairing.seq, err: errors.New("none")})
+	mm, _ = m.Update(stateMsg{st: e.state()})
+	if v := ansi.Strip(mm.(Model).View()); !strings.Contains(v, "No bridge answered") {
+		t.Fatalf("setup view:\n%s", v)
+	}
 	for _, r := range "10.0.0.161x" {
 		mm, _ = mm.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
@@ -378,43 +382,42 @@ func TestSetupFlow(t *testing.T) {
 	if got := mm.(Model).setup.ip; got != "10.0.0.161" {
 		t.Fatalf("address field: %q", got)
 	}
-	mm, cmd = mm.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if mm.(Model).setup.phase != setupPair || cmd == nil {
-		t.Fatal("Enter should start pairing")
+	mm, _ = mm.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if e.pairing.phase != pairButton || e.pairing.ip != "10.0.0.161" {
+		t.Fatalf("Enter should start pairing with the address: %+v", e.pairing)
 	}
+	mm, _ = mm.(Model).Update(stateMsg{st: e.state()})
 	v := ansi.Strip(mm.(Model).View())
 	if !strings.Contains(v, setupTitle) || !strings.Contains(v, "10.0.0.161") || !strings.Contains(v, "link button") {
 		t.Fatalf("setup view:\n%s", v)
 	}
 	mm, _ = mm.(Model).Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if mm.(Model).setup.phase != setupEnterIP {
-		t.Fatal("Esc should stop pairing")
+	stopped := e.pairing.seq
+	mm, _ = mm.(Model).Update(stateMsg{st: e.state()})
+	if e.pairing.phase != "" || mm.(Model).setup == nil {
+		t.Fatalf("Esc should stop pairing and stay in setup: %+v", e.pairing)
 	}
-	// A late reply from the stopped run is ignored.
-	mm, _ = mm.(Model).Update(pairMsg{seq: 0, key: "k"})
-	if mm.(Model).setup == nil {
-		t.Fatal("stale pairing reply must not finish setup")
+	// A late reply from the stopped run is ignored; Enter tries again and
+	// the key pairs: the daemon saves the configuration, opens the bridge
+	// and reads, and the picker leaves setup with a note saying where the
+	// key went, until that reading lands.
+	e.handle(pairMsg{seq: stopped, key: "k"})
+	if e.bridge != nil {
+		t.Fatal("a stale pairing reply must not pair")
 	}
-	// A key from the current run saves the configuration and asks the
-	// machine to reconnect.
-	m = mm.(Model)
-	m.setup.phase = setupPair
-	mm, _ = m.Update(pairMsg{seq: m.setup.seq, key: "newkey"})
+	mm, _ = mm.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	e.handle(pairMsg{seq: e.pairing.seq, key: "newkey"})
+	if _, key, err := loadOpenHueConfig(); err != nil || key != "newkey" {
+		t.Fatalf("configuration after pairing: %v %q", err, key)
+	}
+	if e.unpaired || e.bridge == nil || !e.reading || rec(e).roomLists != 1 || !e.readInFlight {
+		t.Fatalf("after pairing: unpaired=%v bridge=%v reading=%v rooms=%d", e.unpaired, e.bridge != nil, e.reading, rec(e).roomLists)
+	}
+	mm, _ = mm.(Model).Update(stateMsg{st: e.state()})
 	m = mm.(Model)
 	if m.setup != nil {
 		t.Fatalf("pairing should finish setup: %+v", m.setup)
 	}
-	if _, key, err := loadOpenHueConfig(); err != nil || key != "newkey" {
-		t.Fatalf("configuration after pairing: %v %q", err, key)
-	}
-	// The daemon reopened the bridge and reads; the note says where the
-	// configuration went until that reading lands.
-	if e.unpaired || e.bridge == nil || !e.reading || rec(e).roomLists != 1 || !e.readInFlight {
-		t.Fatalf("after pairing: unpaired=%v bridge=%v reading=%v rooms=%d", e.unpaired, e.bridge != nil, e.reading, rec(e).roomLists)
-	}
-	m.width, m.height = 80, 50
-	mm, _ = m.Update(stateMsg{st: e.state()})
-	m = mm.(Model)
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "Paired; configuration saved in") {
 		t.Fatalf("the note should show:\n%s", v)
 	}
@@ -425,31 +428,49 @@ func TestSetupFlow(t *testing.T) {
 		t.Fatalf("the note should clear once the reading lands: note=%q reading=%v", m.note, m.st.Reading)
 	}
 
-	// Started with -setup, the picker connects only once pairing is done,
-	// so nothing it does reaches the old bridge meanwhile.
+	// Started with -setup on a daemon that has a bridge, the picker
+	// connects at once and has the daemon pair again. The first state,
+	// from before pairing began, says the bridge is fine; that must not
+	// end setup.
 	e2 := fresh()
 	dialed := 0
 	m = newModel(func() link { dialed++; return &loopback{e: e2} }, "", RGB{}, true)
-	if m.setup == nil || m.Init() == nil {
-		t.Fatal("-setup should start pairing and discovery")
-	}
 	mm, _ = m.Update(startMsg{})
-	if m = mm.(Model); dialed != 0 || m.link != nil {
-		t.Fatal("no connection while pairing")
+	mm, _ = mm.(Model).Update(stateMsg{st: e2.state()})
+	m = mm.(Model)
+	if dialed != 1 || m.setup == nil || e2.pairing.phase != pairDiscovering {
+		t.Fatalf("-setup: dialed=%d setup=%v pairing=%+v", dialed, m.setup != nil, e2.pairing)
 	}
-	m.setup.phase, m.setup.ip = setupPair, "10.0.0.9"
-	mm, _ = m.Update(pairMsg{seq: m.setup.seq, key: "k2"})
-	if m = mm.(Model); m.setup != nil {
-		t.Fatalf("pairing should finish: %+v", m.setup)
+	e2.handle(discoverMsg{seq: e2.pairing.seq, ip: "10.0.0.9"})
+	mm, _ = m.Update(stateMsg{st: e2.state()})
+	e2.handle(pairMsg{seq: e2.pairing.seq, key: "k2"})
+	mm, _ = mm.(Model).Update(stateMsg{st: e2.state()})
+	if m = mm.(Model); m.setup != nil || !e2.reading {
+		t.Fatalf("pairing should finish: setup=%+v reading=%v", m.setup, e2.reading)
 	}
-	// A state from before the daemon took the reconnect still says
-	// unpaired; it must not send the picker back into setup.
+	// A picker opening while another one is already pairing follows that
+	// run rather than starting its own.
+	e3 := fresh()
+	e3.bridge, e3.unpaired = nil, true
+	e3.apply(Command{Cmd: cmdPair, Bridge: "10.0.0.9"})
+	run := e3.pairing.seq
+	m3 := newModel(nil, "", RGB{}, false)
+	m3.link = &loopback{e: e3}
+	mm, _ = m3.Update(stateMsg{st: e3.state()})
+	if m3 = mm.(Model); m3.setup == nil || !m3.setup.started || e3.pairing.seq != run || e3.pairing.phase != pairButton {
+		t.Fatalf("a run under way should be followed, not restarted: setup=%+v pairing=%+v", m3.setup, e3.pairing)
+	}
+	e3.handle(pairMsg{seq: run, key: "k3"})
+	mm, _ = m3.Update(stateMsg{st: e3.state()})
+	if m3 = mm.(Model); m3.setup != nil {
+		t.Fatal("the followed run's key should finish setup")
+	}
+
+	// A state from before the daemon opened the bridge still says unpaired;
+	// it must not send the picker back into setup.
 	mm, _ = m.Update(stateMsg{st: State{Presets: normalizePresets(nil), Bridge: bridgeUnpaired}})
 	if m = mm.(Model); m.setup != nil {
 		t.Fatal("an old unpaired state should not restart setup after pairing")
-	}
-	if dialed != 1 || m.link == nil || !e2.reading {
-		t.Fatalf("after pairing: dialed=%d link=%v reconnected=%v", dialed, m.link != nil, e2.reading)
 	}
 }
 

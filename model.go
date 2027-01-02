@@ -81,8 +81,8 @@ type Model struct {
 
 type startMsg struct{} // Init cannot change the model; the link opens here
 
-// newModel makes a picker that connects when it starts, or, with setup,
-// pairs a bridge first and connects after.
+// newModel makes a picker that connects when it starts; with setup it
+// opens the setup screen and has the daemon pair a bridge.
 func newModel(connect func() link, room string, bg RGB, setup bool) Model {
 	m := Model{
 		connect:    connect,
@@ -100,9 +100,6 @@ func newModel(connect func() link, room string, bg RGB, setup bool) Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	if m.setup != nil {
-		return discoverCmd()
-	}
 	return func() tea.Msg { return startMsg{} }
 }
 
@@ -372,8 +369,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case startMsg:
-		if m.link == nil && m.setup == nil {
-			m.link = m.connect() // with -setup, finishSetup connects
+		if m.link == nil {
+			m.link = m.connect()
 		}
 		return m, nil
 	case linkMsg:
@@ -388,11 +385,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case stateMsg:
 		return m.onState(msg.st)
-	case discoverMsg, pairMsg:
-		if m.setup != nil {
-			return m.onSetupMsg(msg)
-		}
-		return m, nil
 	case tea.KeyMsg:
 		if m.setup != nil {
 			return m.onSetupKey(msg)
@@ -418,9 +410,20 @@ func (m Model) onState(st State) (tea.Model, tea.Cmd) {
 		m.paired = false
 	}
 	if m.setup == nil && st.Bridge == bridgeUnpaired && !m.paired {
-		// The daemon has no bridge yet: pair one.
-		m.setup = newSetup()
-		return m, discoverCmd()
+		m.setup = newSetup() // the daemon has no bridge yet: pair one
+	}
+	if m.setup != nil {
+		if !m.setup.started {
+			if st.Pairing == "" {
+				m.beginPairing()
+			} else {
+				m.setup.started = true // another picker is pairing already: follow that run
+			}
+		}
+		m.onSetupState(st)
+		if m.setup != nil {
+			return m, nil
+		}
 	}
 	if m.note != "" {
 		if st.Reading {

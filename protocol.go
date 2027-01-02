@@ -30,13 +30,17 @@ type Command struct {
 	To         int     `json:"to,omitempty"`         // move
 	Key        string  `json:"key,omitempty"`        // key; "" clears
 	Room       string  `json:"room,omitempty"`       // room
+	Bridge     string  `json:"bridge,omitempty"`     // pair: the bridge's address; empty looks for one on the network
+	Cancel     bool    `json:"cancel,omitempty"`     // pair: stop pairing
 }
 
 // The commands. hsl and brightness set values; how a key press or a wheel
 // click maps to a value is the picker's business. begin and end bracket a
 // drag, so its edits are one undo step however long it pauses; edits
-// outside a bracket close their step once they stop for a moment.
-// reconnect reopens the bridge after pairing.
+// outside a bracket close their step once they stop for a moment. pair
+// finds a bridge (or takes its address), waits for the link button and
+// writes the key the bridge is then opened with; the state reports how
+// it is going. reconnect reopens the bridge after pairing done elsewhere.
 const (
 	cmdHsl        = "hsl"
 	cmdBrightness = "brightness"
@@ -53,6 +57,7 @@ const (
 	cmdBegin      = "begin"
 	cmdEnd        = "end"
 	cmdReconnect  = "reconnect"
+	cmdPair       = "pair" // Bridge, Cancel: pair with a bridge; see pairing in statemachine.go
 )
 
 // State is what a picker draws. Presets has the default preset in slot 0,
@@ -70,12 +75,17 @@ type State struct {
 	Selected    int       `json:"selected"` // the slot whose preset shows; -1 for none
 	CanUndo     bool      `json:"canUndo"`
 	CanRedo     bool      `json:"canRedo"`
-	Reading     bool      `json:"reading"`         // the room's first read is out
-	Unreachable bool      `json:"unreachable"`     // the bridge did not answer the last read or send
-	Status      string    `json:"status"`          // the last error, "" when all is well
-	Bridge      string    `json:"bridge"`          // "ok", "unpaired", or why the bridge could not be opened
-	Pending     bool      `json:"pending"`         // sends handed to the bridge and not yet answered
-	Reply       int       `json:"reply,omitempty"` // the id of the command this state answers; 0 otherwise
+	Reading     bool      `json:"reading"`     // the room's first read is out
+	Unreachable bool      `json:"unreachable"` // the bridge did not answer the last read or send
+	Status      string    `json:"status"`      // the last error, "" when all is well
+	Bridge      string    `json:"bridge"`      // "ok", "unpaired", or why the bridge could not be opened
+	Pending     bool      `json:"pending"`     // sends handed to the bridge and not yet answered
+	// Pairing, started by the pair command.
+	Pairing    string `json:"pairing"`         // "", discovering, button (press the link button) or failed
+	PairBridge string `json:"pairBridge"`      // the bridge being paired, or found
+	PairNote   string `json:"pairNote"`        // why pairing failed, or where the key went when it succeeded
+	PairWait   int    `json:"pairWait"`        // seconds left for the link button
+	Reply      int    `json:"reply,omitempty"` // the id of the command this state answers; 0 otherwise
 }
 
 // Bridge values.
@@ -103,6 +113,10 @@ func (e *machine) state() State {
 		CanUndo: len(e.undoStack) > 0, CanRedo: len(e.redoStack) > 0,
 		Reading: e.reading, Unreachable: e.unreachable, Status: e.status,
 		Bridge: bridgeOK, Pending: e.pending > 0,
+		Pairing: e.pairing.phase, PairBridge: e.pairing.ip, PairNote: e.pairing.note,
+	}
+	if e.pairing.phase == pairButton {
+		st.PairWait = pairAttempts - e.pairing.attempts
 	}
 	switch {
 	case e.unpaired:
@@ -159,6 +173,8 @@ func (e *machine) apply(c Command) error {
 	case cmdEnd:
 		e.held = false
 		e.endEdit()
+	case cmdPair:
+		e.pair(c.Bridge, c.Cancel)
 	case cmdReconnect:
 		e.connect() // after pairing, with a picker open: read the room now
 		e.refresh()

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,8 @@ type host interface {
 	read(b *Bridge, room string, full bool, gen int) // read the room; a readMsg follows
 	rooms(b *Bridge)                                 // list the rooms; a roomsMsg follows
 	after(d time.Duration, msg any)                  // deliver msg after d
+	discover(seq int)                                // look for a bridge on the network; a discoverMsg follows
+	pairTry(ip string, seq int)                      // ask the bridge for a key once; a pairMsg follows
 }
 
 type machine struct {
@@ -80,6 +83,7 @@ type machine struct {
 	placeholder  bool      // observed is the room left, until this room is read in full
 	readInFlight bool
 	listening    bool // a picker is connected: the room is read; idle stops reads until start
+	pairing      pairing
 	readRetry    int
 }
 
@@ -96,7 +100,19 @@ type (
 		err     error
 		full    bool
 	}
-	roomsMsg struct {
+	discoverMsg struct {
+		seq int
+		ip  string
+		err error
+	}
+	pairMsg struct {
+		seq   int
+		key   string
+		retry bool // the link button has not been pressed yet
+		err   error
+	}
+	pairAgainMsg int // ask the bridge again, a second after a retry
+	roomsMsg     struct {
 		b     *Bridge // the bridge asked; one since replaced is ignored
 		names []string
 		err   error
@@ -877,6 +893,14 @@ func (e *machine) handle(msg any) {
 		}
 	case readMsg:
 		e.onRead(msg)
+	case discoverMsg:
+		e.onDiscover(msg)
+	case pairMsg:
+		e.onPair(msg)
+	case pairAgainMsg:
+		if int(msg) == e.pairing.seq && e.pairing.phase == pairButton {
+			e.h.pairTry(e.pairing.ip, e.pairing.seq)
+		}
 	case roomsMsg:
 		if msg.b != e.bridge {
 			return // a bridge since replaced
@@ -999,5 +1023,96 @@ func (e *machine) onRead(msg readMsg) {
 	e.show()
 	if e.wantFull && !msg.full {
 		e.readCmd(true) // asked for while a partial read was out
+	}
+}
+
+// ---- Pairing ----
+
+// Pairing finds a bridge on the network (or takes its address), asks it
+// for a key once a second while the link button is awaited, and writes the
+// key where the OpenHue CLI keeps its configuration, which is where the
+// bridge is opened from. The state reports the phase, so any picker can
+// show it and supply an address.
+const (
+	pairDiscovering = "discovering" // looking for a bridge on the network
+	pairButton      = "button"      // asking the bridge for a key; the link button must be pressed
+	pairFailed      = "failed"      // see the note; a pair command with an address tries again
+	pairAttempts    = 60            // one a second: the bridge accepts a press for 30 s
+	pairRetryAfter  = time.Second
+)
+
+type pairing struct {
+	phase    string
+	ip       string // the bridge being paired, or found
+	note     string // why it failed, or where the key went
+	attempts int
+	seq      int // ties replies to the current run; earlier runs' replies are ignored
+}
+
+// pair starts pairing with the bridge at ip, or with one found on the
+// network when ip is empty; cancel stops the run under way.
+func (e *machine) pair(ip string, cancel bool) {
+	e.pairing.seq++
+	e.pairing.note, e.pairing.attempts = "", 0
+	if cancel {
+		e.pairing.phase = ""
+		return
+	}
+	if ip = strings.TrimSpace(ip); ip != "" {
+		e.pairing.ip, e.pairing.phase = ip, pairButton
+		e.h.pairTry(ip, e.pairing.seq)
+		return
+	}
+	e.pairing.phase = pairDiscovering
+	e.h.discover(e.pairing.seq)
+}
+
+func (e *machine) pairFail(note string) {
+	e.pairing.phase, e.pairing.note = pairFailed, note
+}
+
+func (e *machine) onDiscover(msg discoverMsg) {
+	if msg.seq != e.pairing.seq || e.pairing.phase != pairDiscovering {
+		return
+	}
+	if msg.err != nil || msg.ip == "" {
+		e.pairFail("No bridge answered. Give its address (the Hue app shows it under Settings › My Hue system › the bridge).")
+		return
+	}
+	e.pairing.ip, e.pairing.phase = msg.ip, pairButton
+	e.h.pairTry(msg.ip, e.pairing.seq)
+}
+
+func (e *machine) onPair(msg pairMsg) {
+	if msg.seq != e.pairing.seq || e.pairing.phase != pairButton {
+		return
+	}
+	switch {
+	case msg.retry:
+		e.pairing.attempts++
+		if e.pairing.attempts >= pairAttempts {
+			e.pairFail("The link button was not pressed in time.")
+			return
+		}
+		e.h.after(pairRetryAfter, pairAgainMsg(e.pairing.seq))
+	case msg.err != nil:
+		e.pairFail("Could not pair: " + msg.err.Error() + ". Check the address.")
+	case msg.key == "":
+		e.pairFail("The bridge gave no key.")
+	default:
+		path, err := saveOpenHueConfig(e.pairing.ip, msg.key)
+		if err != nil {
+			e.pairFail("Paired, but could not save the configuration: " + err.Error())
+			return
+		}
+		e.connect()
+		if e.bridge == nil {
+			e.pairFail("Saved " + path + " but could not open the bridge: " + e.bridgeErr)
+			return
+		}
+		e.pairing.phase, e.pairing.note = "", "Paired; configuration saved in "+path
+		if e.listening {
+			e.refresh()
+		}
 	}
 }
