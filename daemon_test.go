@@ -20,6 +20,7 @@ type fakeBridge struct {
 	st    RoomState
 	rooms []string
 	reads int
+	lists int
 }
 
 func (f *fakeBridge) read(_ *Bridge, _ context.Context, _ string, _ bool) (RoomState, error) {
@@ -30,7 +31,16 @@ func (f *fakeBridge) read(_ *Bridge, _ context.Context, _ string, _ bool) (RoomS
 }
 
 func (f *fakeBridge) roomList(_ *Bridge, _ context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists++
 	return f.rooms, nil
+}
+
+func (f *fakeBridge) listed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
 }
 
 func (f *fakeBridge) count() int {
@@ -52,6 +62,7 @@ func startDaemonForTest(t *testing.T, fake *fakeBridge) (*daemon, string) {
 	t.Cleanup(func() { ln.Close() })
 	d := newDaemon()
 	d.tickEvery = 20 * time.Millisecond
+	d.idleAfter = 50 * time.Millisecond
 	d.readFn, d.roomsFn = fake.read, fake.roomList
 	d.snd.set = func(*Bridge, context.Context, string, SetOpts) error { return nil }
 	go d.snd.run()
@@ -177,7 +188,7 @@ func TestTheRoomIsPolledOnlyWhileAPickerIsConnected(t *testing.T) {
 		t.Fatalf("the room should be polled while a picker is connected: %d reads", n)
 	}
 	a.c.Close()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond) // past the idle grace
 	n := fake.count()
 	time.Sleep(200 * time.Millisecond)
 	if fake.count() != n {
@@ -189,6 +200,33 @@ func TestTheRoomIsPolledOnlyWhileAPickerIsConnected(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	if fake.count() != n+1 {
 		t.Fatalf("a new picker should start a reading: %d then %d", n, fake.count())
+	}
+}
+
+func TestPickersComingAndGoingWithinTheGraceAreOneVisit(t *testing.T) {
+	fake := &fakeBridge{st: RoomState{On: true, Brightness: 40}, rooms: []string{"Basement"}}
+	_, path := startDaemonForTest(t, fake)
+	a := connect(t, path)
+	a.until(func(st State) bool { return st.Brightness == 40 })
+	a.c.Close()
+	// A knob's clicks: each a picker that connects, acts and leaves.
+	for range 5 {
+		b := connect(t, path)
+		if st := b.next(); !st.Read {
+			t.Fatal("a picker arriving within the grace should find the room read")
+		}
+		b.c.Close()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := fake.listed(); n != 1 {
+		t.Fatalf("the room list should have been fetched once for the visit, not %d times", n)
+	}
+	time.Sleep(150 * time.Millisecond) // the grace passes with nobody connected
+	c := connect(t, path)
+	c.next()
+	time.Sleep(60 * time.Millisecond)
+	if n := fake.listed(); n != 2 {
+		t.Fatalf("a picker after the grace is a new visit: %d room lists", n)
 	}
 }
 

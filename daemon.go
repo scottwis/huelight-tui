@@ -25,6 +25,7 @@ const (
 	tickEvery   = time.Second
 	pollTicks   = 5
 	fullTicks   = 30
+	idleAfter   = 30 * time.Second // how long the last picker must be gone before the room is left alone
 	eventBuffer = 64
 )
 
@@ -39,6 +40,7 @@ type daemon struct {
 	readFn    readFunc  // the bridge's Read, or a test's
 	roomsFn   roomsFunc // the bridge's Rooms, or a test's
 	tickEvery time.Duration
+	idleAfter time.Duration
 }
 
 type (
@@ -47,7 +49,7 @@ type (
 )
 
 func newDaemon() *daemon {
-	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, holders: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms, tickEvery: tickEvery}
+	d := &daemon{events: make(chan any, eventBuffer), clients: map[*client]bool{}, holders: map[*client]bool{}, readFn: (*Bridge).Read, roomsFn: (*Bridge).Rooms, tickEvery: tickEvery, idleAfter: idleAfter}
 	d.snd = newSender((*Bridge).Set, func(msg any) { d.events <- msg })
 	return d
 }
@@ -147,11 +149,16 @@ func (c *client) send(line []byte) {
 	}
 }
 
-// run is the loop that owns the state machine.
+// run is the loop that owns the state machine. The room is read while a
+// picker is connected, and for idleAfter once the last one has gone: a
+// knob is a picker per click, and a burst of them is one visit, not a
+// room list and a full reading each.
 func (d *daemon) run() {
 	tick := time.NewTicker(d.tickEvery)
 	tick.Stop()
 	ticks := 0
+	idle := time.NewTimer(d.idleAfter)
+	idle.Stop()
 	for {
 		var asker *client // the picker whose command this turn applied, answered with its id
 		var id int
@@ -160,9 +167,12 @@ func (d *daemon) run() {
 			switch ev := ev.(type) {
 			case clientNew:
 				if len(d.clients) == 0 {
-					d.sm.start() // the room list and a full reading, as the picker did on start
-					ticks = 0
-					tick.Reset(d.tickEvery)
+					idle.Stop()
+					if !d.sm.listening {
+						d.sm.start() // the room list and a full reading, as the picker did on start
+						ticks = 0
+						tick.Reset(d.tickEvery)
+					}
 				}
 				d.clients[ev.c] = true
 				ev.c.send(encode(d.sm.state()))
@@ -172,13 +182,17 @@ func (d *daemon) run() {
 			case clientGone:
 				d.onGone(ev.c)
 				if len(d.clients) == 0 {
-					tick.Stop()
-					d.sm.idle()
+					idle.Reset(d.idleAfter)
 				}
 			case probe:
 				ev.f()
 			default:
 				d.sm.handle(ev)
+			}
+		case <-idle.C:
+			if len(d.clients) == 0 {
+				tick.Stop()
+				d.sm.idle()
 			}
 		case <-tick.C:
 			ticks++

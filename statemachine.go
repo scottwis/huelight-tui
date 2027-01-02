@@ -83,6 +83,7 @@ type machine struct {
 	placeholder  bool      // observed is the room left, until this room is read in full
 	readInFlight bool
 	listening    bool // a picker is connected: the room is read; idle stops reads until start
+	read         bool // the room shown has answered a read since the visit began or the room changed
 	pairing      pairing
 	readRetry    int
 }
@@ -308,6 +309,7 @@ func (e *machine) start() {
 	if e.bridge == nil {
 		return
 	}
+	e.read = false
 	e.h.rooms(e.bridge)
 	e.readCmd(true)
 }
@@ -533,7 +535,7 @@ func (e *machine) applySnapshot(snap Snapshot) bool {
 // moved to; the colour it restored is sent by the edit itself.
 func (e *machine) afterHistory(roomChanged bool) {
 	if roomChanged {
-		e.reading = true
+		e.reading, e.read = true, false
 		e.readCmd(true)
 	}
 }
@@ -748,7 +750,7 @@ func (e *machine) setRoom(name string) {
 		return
 	}
 	e.edit(func() { e.switchRoom(name) })
-	e.reading = true
+	e.reading, e.read = true, false
 	e.readCmd(true)
 }
 
@@ -976,6 +978,7 @@ func (e *machine) onRead(msg readMsg) {
 	}
 	e.reading = false
 	if msg.err != nil {
+		e.read = true // answered, if only to say the bridge is not: a knob reports that rather than waiting
 		e.unreachable = true
 		e.status = "bridge: " + msg.err.Error()
 		if e.wantFull {
@@ -992,6 +995,7 @@ func (e *machine) onRead(msg readMsg) {
 		}
 		return
 	}
+	e.read = true
 	e.observed.on = msg.st.On
 	if msg.st.Brightness > 0 {
 		e.observed.brightness = int(clamp(float64(msg.st.Brightness), 1, 100))
