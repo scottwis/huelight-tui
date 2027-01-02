@@ -1,0 +1,7 @@
+[Unit]
+Description=huelight daemon: owns the Hue lights for every picker
+Requires=huelight.socket
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/huelight serve

@@ -94,11 +94,21 @@ func TestResolveVersion(t *testing.T) {
 	}
 }
 
-// picker is a terminal picker on a state machine with no bridge, so edits
-// confirm themselves.
+// loopback wires a picker straight to a state machine: a command is
+// applied at once, and the test hands the state back with sync.
+type loopback struct {
+	e  *machine
+	id int // the last command's id, echoed by the next sync
+}
+
+func (l *loopback) send(c Command) { l.id = c.ID; l.e.apply(c) }
+
+// picker is a terminal picker on a loopback state machine with no bridge,
+// so edits confirm themselves.
 type picker struct {
 	m Model
 	e *machine
+	l *loopback
 }
 
 func newPicker(t *testing.T) *picker {
@@ -110,17 +120,20 @@ func newPicker(t *testing.T) *picker {
 	e.show()
 	e.presets = normalizePresets(nil)
 	e.rooms = []string{"Basement", "Kitchen"}
-	p := &picker{e: e, m: newModel(e, RGB{0.1, 0.1, 0.1})}
+	p := &picker{e: e, l: &loopback{e: e}, m: newModel(nil, "", RGB{0.1, 0.1, 0.1}, false)}
+	p.m.link = p.l
 	p.m.width, p.m.height = 80, 50
 	p.sync()
 	return p
 }
 
-// sync fires the machine's timers (debounces and settles) and lets the
-// picker take the state.
+// sync fires the machine's timers (debounces and settles) and delivers
+// its state to the picker, as the daemon would.
 func (p *picker) sync() {
 	rec(p.e).fire(p.e)
-	mm, _ := p.m.Update(tea.WindowSizeMsg{Width: p.m.width, Height: p.m.height})
+	st := p.e.state()
+	st.Reply, p.l.id = p.l.id, 0
+	mm, _ := p.m.Update(stateMsg{st: st})
 	p.m = mm.(Model)
 }
 
@@ -169,6 +182,24 @@ func TestViewShape(t *testing.T) {
 	p.sync()
 	if v := ansi.Strip(p.m.View()); !strings.Contains(v, "reading") {
 		t.Errorf("a reading picker should say so:\n%s", v)
+	}
+	// Before the daemon answers, the picker says so; -room is asked for
+	// once it has.
+	e2 := fresh()
+	m2 := newModel(nil, "Kitchen", RGB{}, false)
+	m2.link = &loopback{e: e2}
+	m2.width, m2.height = 80, 50
+	if v := ansi.Strip(m2.View()); !strings.Contains(v, "Connecting") {
+		t.Errorf("unconnected picker should say so:\n%s", v)
+	}
+	mm2, _ := m2.Update(linkMsg{err: errors.New("no socket")})
+	if v := ansi.Strip(mm2.(Model).View()); !strings.Contains(v, "Cannot reach the huelight daemon") {
+		t.Errorf("an unreachable daemon should show:\n%s", v)
+	}
+	e2.rooms = []string{"Basement", "Kitchen"}
+	m2.Update(stateMsg{st: e2.state()})
+	if e2.room != "Kitchen" {
+		t.Errorf("-room should switch the daemon's room once it answers: %s", e2.room)
 	}
 }
 
@@ -263,6 +294,27 @@ func TestASecondShiftWaitsForTheFirstToLand(t *testing.T) {
 	if p.m.cursorIndex != 3 || p.m.presetAt(3).H != 100 {
 		t.Fatalf("a shift after the answer should move on: cursor=%d slot3=%v", p.m.cursorIndex, p.m.presetAt(3))
 	}
+	// A state that was already on its way when the move was sent is not
+	// its answer: the cursor waits for the state carrying the move's id.
+	p.m.shiftPreset(1, 0) // slot 3 -> 4; the loopback has applied it
+	stale := p.e.state()
+	stale.Reply = 0
+	mm, _ := p.m.Update(stateMsg{st: stale})
+	p.m = mm.(Model)
+	if p.m.follow == nil || p.m.cursorIndex != 3 {
+		t.Fatalf("an unrelated state should not end the follow: follow=%v cursor=%d", p.m.follow != nil, p.m.cursorIndex)
+	}
+	p.sync() // the answer
+	if p.m.follow != nil || p.m.cursorIndex != 4 {
+		t.Fatalf("the answer should land the cursor: follow=%v cursor=%d", p.m.follow != nil, p.m.cursorIndex)
+	}
+	// The connection dropping (or coming back) ends the wait: the answer
+	// is not coming on the new one.
+	p.m.shiftPreset(1, 0)
+	mm, _ = p.m.Update(linkMsg{})
+	if p.m = mm.(Model); p.m.follow != nil {
+		t.Fatal("a new connection should clear the follow")
+	}
 }
 
 func TestShiftPresetCursorFollowsRowCollapse(t *testing.T) {
@@ -303,15 +355,18 @@ func TestSetupFlow(t *testing.T) {
 		t.Fatalf("xdg path: %s", p)
 	}
 
-	// A machine without a bridge puts the picker into setup.
+	// A daemon without a bridge puts the picker into setup.
 	e := fresh()
 	e.bridge, e.unpaired = nil, true
 	e.statePath = t.TempDir() + "/p.json"
-	m := newModel(e, RGB{})
+	m := newModel(nil, "", RGB{}, false)
+	m.link = &loopback{e: e}
 	var mm tea.Model
 	var cmd tea.Cmd
-	if m.setup == nil || m.Init() == nil {
-		t.Fatal("an unpaired machine should start setup and discovery")
+	mm, cmd = m.Update(stateMsg{st: e.state()})
+	m = mm.(Model)
+	if m.setup == nil || cmd == nil {
+		t.Fatal("an unpaired daemon should start setup and discovery")
 	}
 	// Typing an address, Enter starts pairing, Esc stops it.
 	m.setup = &setupState{phase: setupEnterIP, message: msgNotFound}
@@ -352,56 +407,49 @@ func TestSetupFlow(t *testing.T) {
 	if _, key, err := loadOpenHueConfig(); err != nil || key != "newkey" {
 		t.Fatalf("configuration after pairing: %v %q", err, key)
 	}
-	// The machine reopened the bridge and reads; the note says where the
+	// The daemon reopened the bridge and reads; the note says where the
 	// configuration went until that reading lands.
 	if e.unpaired || e.bridge == nil || !e.reading || rec(e).roomLists != 1 || !e.readInFlight {
 		t.Fatalf("after pairing: unpaired=%v bridge=%v reading=%v rooms=%d", e.unpaired, e.bridge != nil, e.reading, rec(e).roomLists)
 	}
 	m.width, m.height = 80, 50
+	mm, _ = m.Update(stateMsg{st: e.state()})
+	m = mm.(Model)
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "Paired; configuration saved in") {
 		t.Fatalf("the note should show:\n%s", v)
 	}
 	req := rec(e).lastRead()
-	mm, _ = m.Update(readMsg{room: req.room, gen: req.gen, started: time.Now(), st: RoomState{On: true, Brightness: 50}, full: true})
+	e.handle(readMsg{b: e.bridge, room: req.room, gen: req.gen, started: time.Now(), st: RoomState{On: true, Brightness: 50}, full: true})
+	mm, _ = m.Update(stateMsg{st: e.state()})
 	if m = mm.(Model); m.note != "" || m.st.Reading {
 		t.Fatalf("the note should clear once the reading lands: note=%q reading=%v", m.note, m.st.Reading)
 	}
-}
 
-func TestStartupReadIsStartedByTheLiveModel(t *testing.T) {
-	// Init runs on a copy of the model, so the first read is started by a
-	// message, where the live machine records it as in flight.
-	p := newPicker(t)
-	p.e.bridge = &Bridge{}
-	if p.m.Init() == nil || p.e.readInFlight {
-		t.Fatal("Init should return commands and not start the read")
+	// Started with -setup, the picker connects only once pairing is done,
+	// so nothing it does reaches the old bridge meanwhile.
+	e2 := fresh()
+	dialed := 0
+	m = newModel(func() link { dialed++; return &loopback{e: e2} }, "", RGB{}, true)
+	if m.setup == nil || m.Init() == nil {
+		t.Fatal("-setup should start pairing and discovery")
 	}
-	p.do(func(m *Model) { mm, _ := m.update(startMsg{}); *m = mm.(Model) })
-	if !p.e.readInFlight || rec(p.e).roomLists != 1 {
-		t.Fatalf("after startMsg: inFlight=%v rooms=%d", p.e.readInFlight, rec(p.e).roomLists)
+	mm, _ = m.Update(startMsg{})
+	if m = mm.(Model); dialed != 0 || m.link != nil {
+		t.Fatal("no connection while pairing")
 	}
-}
-
-func TestQuitWaitsForTheBridge(t *testing.T) {
-	p := newPicker(t)
-	p.e.bridge = &Bridge{}
-	p.e.wantFull = false
-	p.m.cursorActive, p.m.cursorSection, p.m.cursorIndex = true, secSlider, 3
-	p.do(func(m *Model) { m.nudge(-1, false) })
-	// The nudge is still in the debounce; quitting hands it over and waits.
-	var cmd tea.Cmd
-	p.do(func(m *Model) { mm, c := m.Update(tea.KeyMsg{Type: tea.KeyEsc}); *m, cmd = mm.(Model), c })
-	if cmd != nil || !p.m.quitting || p.e.pending != 1 || !strings.Contains(ansi.Strip(p.m.View()), "sending…") {
-		t.Fatalf("quit should wait for the send: cmd=%v quitting=%v pending=%d", cmd != nil, p.m.quitting, p.e.pending)
+	m.setup.phase, m.setup.ip = setupPair, "10.0.0.9"
+	mm, _ = m.Update(pairMsg{seq: m.setup.seq, key: "k2"})
+	if m = mm.(Model); m.setup != nil {
+		t.Fatalf("pairing should finish: %+v", m.setup)
 	}
-	e := rec(p.e).edits[0]
-	_, carried := toSet(e.want)
-	p.do(func(m *Model) {
-		mm, c := m.Update(sentMsg{room: e.room, carried: carried, gen: e.gen})
-		*m, cmd = mm.(Model), c
-	})
-	if cmd == nil {
-		t.Fatal("quit should follow the last confirmation")
+	// A state from before the daemon took the reconnect still says
+	// unpaired; it must not send the picker back into setup.
+	mm, _ = m.Update(stateMsg{st: State{Presets: normalizePresets(nil), Bridge: bridgeUnpaired}})
+	if m = mm.(Model); m.setup != nil {
+		t.Fatal("an old unpaired state should not restart setup after pairing")
+	}
+	if dialed != 1 || m.link == nil || !e2.reading {
+		t.Fatalf("after pairing: dialed=%d link=%v reconnected=%v", dialed, m.link != nil, e2.reading)
 	}
 }
 

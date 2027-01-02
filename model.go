@@ -3,16 +3,14 @@ package main
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// The terminal picker: a view of the state machine. It keeps only what is
-// its own (the cursor, a drag, the room list, the key prompt) and draws
-// the state the machine reports; every input becomes a command to it.
-// The machine runs in this process for now; its I/O and timers come back
-// through the program as messages (teaHost, main.go).
+// The terminal picker: a view of the state machine running in the daemon.
+// It keeps only what is its own (the cursor, a drag, the room list, the
+// key prompt) and draws the state the daemon publishes; every input
+// becomes a command to it over the socket.
 
 type section int
 
@@ -32,12 +30,19 @@ const (
 )
 
 type Model struct {
-	sm       *machine
-	st       State
-	quitting bool // quit once the bridge has every send
+	link    link
+	connect func() link // opens the link; after pairing when started with -setup
+	st      State
+	linked  bool   // a state has arrived
+	linkErr string // why the daemon cannot be reached, "" when it can
 
-	setup *setupState // non-nil while pairing with a bridge
-	note  string      // shown in place of the status until the next reading lands
+	setup    *setupState // non-nil while pairing with a bridge
+	paired   bool        // reconnect sent; states still saying unpaired are old
+	wantRoom string      // -room: asked for once the daemon answers
+	// After pairing, where the configuration went is shown until the
+	// reading the daemon started on reconnecting has landed.
+	note      string
+	noteShown bool
 
 	roomOpen  bool
 	roomIndex int
@@ -49,11 +54,14 @@ type Model struct {
 	cursorSection section
 	cursorIndex   int
 
-	// A preset just moved: when the next state arrives the cursor goes to
-	// where it landed, which a collapsed row may have shifted. Until then
-	// another move would be computed from the old grid, so it waits.
+	// A preset just moved: when the state answering the move arrives the
+	// cursor goes to where it landed, which a collapsed row may have
+	// shifted. Until then another move would be computed from the old
+	// grid, so it waits.
 	follow   *Preset
 	followAt int
+	followID int // the move's command id, echoed as the answer's reply
+	nextID   int
 
 	drag          dragKind
 	dragIndex     int
@@ -67,25 +75,25 @@ type Model struct {
 	mouseX        int
 	mouseY        int
 	pointer       string
-	tick          int
 	width, height int
 	bg            RGB
 }
 
-type (
-	startMsg struct{} // Init cannot change the model, so the first read starts here
-	tickMsg  time.Time
-)
+type startMsg struct{} // Init cannot change the model; the link opens here
 
-func newModel(sm *machine, bg RGB) Model {
+// newModel makes a picker that connects when it starts, or, with setup,
+// pairs a bridge first and connects after.
+func newModel(connect func() link, room string, bg RGB, setup bool) Model {
 	m := Model{
-		sm:         sm,
+		connect:    connect,
+		wantRoom:   room,
 		sliderDrag: -1,
 		hoverSlot:  -1,
 		bg:         bg,
+		st:         State{Presets: normalizePresets(nil), Selected: -1},
 	}
-	m.st = sm.state()
-	if m.st.Bridge == bridgeUnpaired {
+	m.st.Presets[0] = defaultPreset.clone()
+	if setup {
 		m.setup = newSetup()
 	}
 	return m
@@ -93,19 +101,17 @@ func newModel(sm *machine, bg RGB) Model {
 
 func (m Model) Init() tea.Cmd {
 	if m.setup != nil {
-		return tea.Batch(discoverCmd(), tickCmd())
+		return discoverCmd()
 	}
-	// Init has a value receiver, so a read started here would not be
-	// recorded as in flight; Update starts it on the live machine instead.
-	return tea.Batch(func() tea.Msg { return startMsg{} }, tickCmd())
+	return func() tea.Msg { return startMsg{} }
 }
 
-func tickCmd() tea.Cmd {
-	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+// send hands a command to the daemon.
+func (m *Model) send(c Command) {
+	if m.link != nil {
+		m.link.send(c)
+	}
 }
-
-// send hands a command to the state machine.
-func (m *Model) send(c Command) { m.sm.apply(c) }
 
 // ---- Presets ----
 
@@ -156,17 +162,18 @@ func (m *Model) clearPreset(i int) { m.send(Command{Cmd: cmdClear, Slot: i}) }
 // movePreset asks for the move. With follow, the cursor goes to the
 // preset once the machine says where it landed (the keyboard move).
 func (m *Model) movePreset(from, to int, follow bool) {
-	p := m.presetAt(from)
-	if p == nil || to <= 0 || to >= len(m.st.Presets) || from == to {
-		return
-	}
-	if follow {
+	c := Command{Cmd: cmdMove, Slot: from, To: to}
+	// The daemon checks the move; the cursor follows only one this picker
+	// expects to happen, by its copy of the presets.
+	if p := m.presetAt(from); follow && p != nil && to > 0 && to < len(m.st.Presets) && from != to {
 		if from == 0 {
 			p = &Preset{H: defaultPreset.H, S: defaultPreset.S, L: defaultPreset.L, B: intp(*defaultPreset.B)}
 		}
-		m.follow, m.followAt = p.clone(), to
+		m.nextID++
+		c.ID = m.nextID
+		m.follow, m.followAt, m.followID = p.clone(), to, c.ID
 	}
-	m.send(Command{Cmd: cmdMove, Slot: from, To: to})
+	m.send(c)
 }
 
 // ---- Preset keys ----
@@ -208,16 +215,16 @@ func (m *Model) cancelKeyAssign() bool {
 	return true
 }
 
-// pressKey applies the preset with that key, if any has it.
-func (m *Model) pressKey(key string) bool {
+// pressKey applies the preset with that key, if any has it: the daemon
+// looks the key up. The cursor points at the slot this picker knows for it.
+func (m *Model) pressKey(key string) {
 	for i := range m.st.Presets {
 		if m.keyFor(i) == key && m.presetAt(i) != nil {
 			m.pointAt(secPreset, i)
-			m.applyPreset(i)
-			return true
+			break
 		}
 	}
-	return false
+	m.send(Command{Cmd: cmdPress, Key: key})
 }
 
 // ---- Cursor ----
@@ -350,59 +357,37 @@ func (m *Model) toggleRoomList() {
 	}
 }
 
+// setRoom asks for a room; the daemon drops a choice of the one shown.
 func (m *Model) setRoom(name string) {
-	if name != "" && name != m.st.Room {
+	if name != "" {
 		m.send(Command{Cmd: cmdRoom, Room: name})
 	}
 }
 
-// quit records an open edit step and sends what the debounce still holds
-// before the program ends, so the lights match what the screen showed.
-func (m *Model) quit() tea.Cmd {
-	m.sm.quit()
-	if m.sm.pending > 0 {
-		// Update quits once the bridge has everything.
-		m.quitting = true
-		return nil
-	}
-	return tea.Quit
-}
-
 // ---- Update ----
 
-// Update handles the input, then takes the machine's state as it now is.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	mm, cmd := m.update(msg)
-	nm, ok := mm.(Model)
-	if !ok {
-		return mm, cmd
-	}
-	nm.refresh()
-	if nm.quitting && !nm.st.Pending {
-		return nm, tea.Quit
-	}
-	return nm, cmd
-}
-
-func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case startMsg:
-		m.sm.start()
-		return m, nil
-	case tickMsg:
-		m.tick++
-		m.sm.checkFile() // the panel may have written the shared file
-		if m.tick%5 == 0 {
-			// Colour too every half minute, so changes made elsewhere show.
-			m.sm.poll(m.tick%30 == 0)
+		if m.link == nil && m.setup == nil {
+			m.link = m.connect() // with -setup, finishSetup connects
 		}
-		return m, tickCmd()
-	case sentMsg, readMsg, roomsMsg, debounceMsg, settleMsg, rereadMsg:
-		m.sm.handle(msg)
 		return m, nil
+	case linkMsg:
+		// A connection came up or went down: either way the answer to a
+		// move sent on the old one will not come.
+		m.follow = nil
+		if msg.err != nil {
+			m.linkErr = msg.err.Error()
+		} else {
+			m.linkErr = ""
+		}
+		return m, nil
+	case stateMsg:
+		return m.onState(msg.st)
 	case discoverMsg, pairMsg:
 		if m.setup != nil {
 			return m.onSetupMsg(msg)
@@ -422,19 +407,36 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// refresh takes the machine's state and fits the cursor to it.
-func (m *Model) refresh() {
-	m.st = m.sm.state()
-	if !m.st.Reading {
-		m.note = ""
+// onState takes what the daemon published and fits the cursor to it.
+func (m Model) onState(st State) (tea.Model, tea.Cmd) {
+	first := !m.linked
+	m.st, m.linked = st, true
+	if first && m.wantRoom != "" && st.Room != m.wantRoom {
+		m.send(Command{Cmd: cmdRoom, Room: m.wantRoom})
 	}
-	if m.follow != nil {
-		if i := indexOf(m.st.Presets, m.follow, m.followAt); i >= 0 {
+	if st.Bridge != bridgeUnpaired {
+		m.paired = false
+	}
+	if m.setup == nil && st.Bridge == bridgeUnpaired && !m.paired {
+		// The daemon has no bridge yet: pair one.
+		m.setup = newSetup()
+		return m, discoverCmd()
+	}
+	if m.note != "" {
+		if st.Reading {
+			m.noteShown = true
+		} else if m.noteShown {
+			m.note, m.noteShown = "", false
+		}
+	}
+	if m.follow != nil && st.Reply == m.followID {
+		if i := indexOf(st.Presets, m.follow, m.followAt); i >= 0 {
 			m.cursorIndex = i
 		}
 		m.follow = nil
 	}
 	m.clampCursor()
+	return m, nil
 }
 
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -457,18 +459,18 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setRoom(m.st.Rooms[m.roomIndex])
 			}
 		case "ctrl+c":
-			return m, m.quit()
+			return m, tea.Quit
 		}
 		return m, nil
 	}
 	switch k {
 	case "ctrl+c":
-		return m, m.quit()
+		return m, tea.Quit
 	case "esc":
 		if m.cancelKeyAssign() {
 			return m, nil
 		}
-		return m, m.quit()
+		return m, tea.Quit
 	case "ctrl+z":
 		m.cancelKeyAssign()
 		m.send(Command{Cmd: cmdUndo})
@@ -522,8 +524,8 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !msg.Alt {
 		t := string(msg.Runes)
-		if allowedKey(t) && m.pressKey(t) {
-			return m, nil
+		if allowedKey(t) {
+			m.pressKey(t)
 		}
 	}
 	return m, nil
@@ -531,8 +533,10 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) statusLine() string {
 	switch {
-	case m.quitting:
-		return "sending…"
+	case m.linkErr != "":
+		return "Cannot reach the huelight daemon: " + m.linkErr
+	case !m.linked:
+		return "Connecting to the huelight daemon…"
 	case m.note != "":
 		return m.note
 	case m.st.Bridge != bridgeOK && m.st.Bridge != bridgeUnpaired:

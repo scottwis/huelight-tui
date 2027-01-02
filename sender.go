@@ -26,6 +26,7 @@ type sentMsg struct {
 	room    string
 	carried partial // what the bridge now has: Off goes alone, colour and brightness wait
 	gen     int
+	via     *Bridge // the bridge written to
 	err     error
 }
 
@@ -155,7 +156,7 @@ func (s *sender) run() {
 			continue
 		}
 		for _, g := range b.gens {
-			s.emit(sentMsg{room: b.room, carried: carried, gen: g, err: err})
+			s.emit(sentMsg{room: b.room, carried: carried, gen: g, via: b.via, err: err})
 		}
 		s.pause(s.spacing)
 	}

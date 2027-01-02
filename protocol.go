@@ -1,21 +1,31 @@
 package main
 
-import "fmt"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
 
-// What a picker says to the state machine and what it gets back. In the
-// terminal picker both sides are one process; the shapes are JSON-ready
-// for when they are not.
+// The wire between a picker and the daemon: newline-delimited JSON over
+// the Unix socket, a Command per line in, a State per line out. The daemon
+// sends the state when a picker connects and whenever it changes, and to
+// the picker that sent a command with an id, a state carrying that id as
+// reply once the command has been applied, so the picker can tell the
+// answer from a state that was already on its way.
 
 // Command is one line from a picker. Fields other than Cmd are read only
 // by the commands that take them.
 type Command struct {
 	Cmd        string  `json:"cmd"`
-	ID         int     `json:"id,omitempty"`         // get: echoed as the answer's reply, to tell it from a broadcast
+	ID         int     `json:"id,omitempty"`         // echoed as reply on the state that answers this command
 	H          float64 `json:"h,omitempty"`          // hsl
 	S          float64 `json:"s,omitempty"`          // hsl
 	L          float64 `json:"l,omitempty"`          // hsl
 	Brightness int     `json:"brightness,omitempty"` // brightness: the level, 1-100
 	On         bool    `json:"on,omitempty"`         // power
+	Toggle     bool    `json:"toggle,omitempty"`     // power: the other way from what is shown, whatever On says
 	Slot       int     `json:"slot,omitempty"`       // preset, store, clear, move, key
 	To         int     `json:"to,omitempty"`         // move
 	Key        string  `json:"key,omitempty"`        // key; "" clears
@@ -36,6 +46,7 @@ const (
 	cmdClear      = "clear"
 	cmdMove       = "move"
 	cmdKey        = "key"
+	cmdPress      = "press" // Key: apply the preset that has it
 	cmdUndo       = "undo"
 	cmdRedo       = "redo"
 	cmdRoom       = "room"
@@ -59,11 +70,12 @@ type State struct {
 	Selected    int       `json:"selected"` // the slot whose preset shows; -1 for none
 	CanUndo     bool      `json:"canUndo"`
 	CanRedo     bool      `json:"canRedo"`
-	Reading     bool      `json:"reading"`     // the room's first read is out
-	Unreachable bool      `json:"unreachable"` // the bridge did not answer the last read or send
-	Status      string    `json:"status"`      // the last error, "" when all is well
-	Bridge      string    `json:"bridge"`      // "ok", "unpaired", or why the bridge could not be opened
-	Pending     bool      `json:"pending"`     // sends handed to the bridge and not yet answered
+	Reading     bool      `json:"reading"`         // the room's first read is out
+	Unreachable bool      `json:"unreachable"`     // the bridge did not answer the last read or send
+	Status      string    `json:"status"`          // the last error, "" when all is well
+	Bridge      string    `json:"bridge"`          // "ok", "unpaired", or why the bridge could not be opened
+	Pending     bool      `json:"pending"`         // sends handed to the bridge and not yet answered
+	Reply       int       `json:"reply,omitempty"` // the id of the command this state answers; 0 otherwise
 }
 
 // Bridge values.
@@ -118,7 +130,11 @@ func (e *machine) apply(c Command) error {
 	case cmdBrightness:
 		e.slide(func() { e.setBrightness(c.Brightness) })
 	case cmdPower:
-		e.edit(func() { e.setPower(c.On) })
+		on := c.On
+		if c.Toggle {
+			on = !e.on // a client's toggle is against the machine's state, not its own copy of it
+		}
+		e.edit(func() { e.setPower(on) })
 	case cmdPreset:
 		e.applyPreset(c.Slot)
 	case cmdStore:
@@ -129,6 +145,8 @@ func (e *machine) apply(c Command) error {
 		e.movePreset(c.Slot, c.To)
 	case cmdKey:
 		e.assignKey(c.Slot, c.Key)
+	case cmdPress:
+		e.pressKey(c.Key)
 	case cmdUndo:
 		e.undo()
 	case cmdRedo:
@@ -146,6 +164,39 @@ func (e *machine) apply(c Command) error {
 		e.refresh()
 	default:
 		return fmt.Errorf("unknown command %q", c.Cmd)
+	}
+	return nil
+}
+
+// ---- The wire ----
+
+// socketPath is where the daemon listens: in the login's runtime
+// directory, which systemd's %t names too.
+func socketPath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "huelight.sock")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("huelight-%d.sock", os.Getuid()))
+}
+
+// encode is one wire line.
+func encode(v any) []byte {
+	b, _ := json.Marshal(v)
+	return append(b, '\n')
+}
+
+// decodeCommand parses one line, refusing anything but an object with cmd.
+func decodeCommand(line []byte, c *Command) error {
+	*c = Command{}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	if err := dec.Decode(c); err != nil {
+		return fmt.Errorf("bad command: %v", err)
+	}
+	if dec.More() {
+		return fmt.Errorf("bad command: trailing data")
+	}
+	if c.Cmd == "" {
+		return fmt.Errorf("bad command: no cmd")
 	}
 	return nil
 }

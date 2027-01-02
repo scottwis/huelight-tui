@@ -1,0 +1,11 @@
+# The daemon's socket. systemd holds it from login and starts the daemon on
+# the first connection.
+[Unit]
+Description=huelight daemon socket
+
+[Socket]
+ListenStream=%t/huelight.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

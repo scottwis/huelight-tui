@@ -1,10 +1,17 @@
 # huelight
 
-A terminal colour picker for Philips Hue rooms: the twin of the
-`scott.huelight` Omarchy shell panel, sharing its presets, preset keys, room
-and undo history through `~/.local/state/scott.huelight/presets.json`. It
-talks to the bridge with [openhue-go](https://github.com/openhue/openhue-go)
-using the OpenHue CLI's configuration, so run `openhue setup` once first.
+Philips Hue rooms from the terminal. `huelight serve` is a daemon that owns
+the lights: it holds the room's state, presets, preset keys and undo
+history, saves them in `~/.local/state/scott.huelight/presets.json`, and
+talks to the bridge with
+[openhue-go](https://github.com/openhue/openhue-go) using the OpenHue CLI's
+configuration. `huelight` is the terminal colour picker, a client of the
+daemon over `$XDG_RUNTIME_DIR/huelight.sock`.
+
+The package installs user units: enable the socket once and systemd starts
+the daemon on the picker's first connection.
+
+    systemctl --user enable --now huelight.socket
 
     make build      # ./huelight for this machine
     make test
