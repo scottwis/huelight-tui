@@ -7,10 +7,10 @@
 // the daemon writes.
 //
 // On a machine with no OpenHue configuration the picker starts with a setup
-// screen: it finds the bridge on the network (or takes its address), waits
-// for the link button and writes the key to the OpenHue CLI's configuration
-// file, so the CLI, the knob scripts and the shell panel are set up by the
-// same step. -setup brings that screen back to pair again.
+// screen while the daemon pairs: it finds the bridge on the network (or
+// takes its address), waits for the link button and writes the key to the
+// OpenHue CLI's configuration file, which is where it opens the bridge
+// from. -setup brings that screen back to pair again.
 //
 // Keys: arrows walk the room, sliders, power buttons and preset slots
 // (Shift+Left/Right nudges a slider by ten; Shift+arrows move a preset).

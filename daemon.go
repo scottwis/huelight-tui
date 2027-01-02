@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	openhue "github.com/openhue/openhue-go"
 )
 
 // The daemon runs the state machine for every picker. One goroutine owns
@@ -278,3 +280,29 @@ func (d *daemon) after(dur time.Duration, msg any) {
 // probe runs a function on the daemon's goroutine, where the machine may
 // be looked at; tests use it.
 type probe struct{ f func() }
+
+// discover looks for a bridge on the network.
+func (d *daemon) discover(seq int) {
+	go func() {
+		b, err := openhue.NewBridgeDiscovery(openhue.WithTimeout(3 * time.Second)).Discover()
+		msg := discoverMsg{seq: seq, err: err}
+		if err == nil {
+			msg.ip = b.IpAddress
+		}
+		d.events <- msg
+	}()
+}
+
+// pairTry asks the bridge for a key once. Until the link button is pressed
+// the bridge says so, which comes back with retry set.
+func (d *daemon) pairTry(ip string, seq int) {
+	go func() {
+		a, err := openhue.NewAuthenticator(ip, openhue.WithDeviceType(deviceType()))
+		if err != nil {
+			d.events <- pairMsg{seq: seq, err: err}
+			return
+		}
+		key, retry, err := a.Authenticate()
+		d.events <- pairMsg{seq: seq, key: key, retry: retry, err: err}
+	}()
+}

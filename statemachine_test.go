@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,6 +18,13 @@ type recorder struct {
 	reads     []readReq
 	roomLists int
 	timers    []timer
+	discovers []int
+	pairs     []pairReq
+}
+
+type pairReq struct {
+	ip  string
+	seq int
 }
 
 type readReq struct {
@@ -35,6 +43,8 @@ func (r *recorder) read(_ *Bridge, room string, full bool, gen int) {
 	r.reads = append(r.reads, readReq{room, full, gen})
 }
 func (r *recorder) rooms(_ *Bridge)                { r.roomLists++ }
+func (r *recorder) discover(seq int)               { r.discovers = append(r.discovers, seq) }
+func (r *recorder) pairTry(ip string, seq int)     { r.pairs = append(r.pairs, pairReq{ip, seq}) }
 func (r *recorder) after(d time.Duration, msg any) { r.timers = append(r.timers, timer{d, msg}) }
 func (r *recorder) lastRead() readReq              { return r.reads[len(r.reads)-1] }
 
@@ -1228,4 +1238,116 @@ func TestASendToAReplacedBridgeConfirmsNothing(t *testing.T) {
 	if e.observed.brightness == 40 || e.writeGen != gen || e.pending != 0 || !e.want.empty() {
 		t.Fatalf("old bridge's answer: observed=%d writeGen=%d pending=%d want=%+v", e.observed.brightness, e.writeGen, e.pending, e.want)
 	}
+}
+
+func TestPairingFindsABridgeAndWaitsForTheButton(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	e := fresh()
+	e.bridge, e.unpaired = nil, true
+	e.apply(Command{Cmd: cmdPair})
+	if e.pairing.phase != pairDiscovering || len(rec(e).discovers) != 1 {
+		t.Fatalf("pair should look for a bridge: %+v", e.pairing)
+	}
+	e.handle(discoverMsg{seq: e.pairing.seq - 1, ip: "10.0.0.1"}) // an earlier run's answer
+	if e.pairing.phase != pairDiscovering {
+		t.Fatal("another run's answer should be ignored")
+	}
+	e.handle(discoverMsg{seq: e.pairing.seq, ip: "10.0.0.9"})
+	if e.pairing.phase != pairButton || e.pairing.ip != "10.0.0.9" || len(rec(e).pairs) != 1 {
+		t.Fatalf("a bridge found is asked for a key: %+v pairs=%v", e.pairing, rec(e).pairs)
+	}
+	e.handle(pairMsg{seq: e.pairing.seq, retry: true, err: errors.New("link button not pressed")}) // as the bridge answers
+	if len(rec(e).timers) != 1 || e.state().PairWait != pairAttempts-1 {
+		t.Fatalf("a retry waits a second: timers=%d wait=%d", len(rec(e).timers), e.state().PairWait)
+	}
+	rec(e).fire(e)
+	if len(rec(e).pairs) != 2 {
+		t.Fatal("the bridge is asked again")
+	}
+	e.handle(pairMsg{seq: e.pairing.seq, key: "k"})
+	if e.pairing.phase != "" || e.unpaired || e.bridge == nil || !strings.Contains(e.pairing.note, "saved in") {
+		t.Fatalf("the key pairs: %+v unpaired=%v bridge=%v", e.pairing, e.unpaired, e.bridge != nil)
+	}
+	if _, key, err := loadOpenHueConfig(); err != nil || key != "k" {
+		t.Fatalf("configuration: %v %q", err, key)
+	}
+	// A picker is listening, so the new bridge is read at once.
+	if !e.reading || rec(e).roomLists != 1 || len(rec(e).reads) != 1 {
+		t.Fatalf("after pairing: reading=%v rooms=%d reads=%d", e.reading, rec(e).roomLists, len(rec(e).reads))
+	}
+	st := e.state()
+	if st.Bridge != bridgeOK || st.Pairing != "" || !strings.Contains(st.PairNote, "Paired") {
+		t.Fatalf("state after pairing: %+v", st)
+	}
+}
+
+func TestPairingGivesUpWhenTheButtonIsNotPressed(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	e := fresh()
+	e.bridge, e.unpaired = nil, true
+	e.apply(Command{Cmd: cmdPair, Bridge: " 10.0.0.9 "})
+	if e.pairing.phase != pairButton || e.pairing.ip != "10.0.0.9" || len(rec(e).discovers) != 0 {
+		t.Fatalf("an address skips discovery: %+v", e.pairing)
+	}
+	for i := 0; i < pairAttempts; i++ {
+		e.handle(pairMsg{seq: e.pairing.seq, retry: true, err: errors.New("link button not pressed")})
+	}
+	if e.pairing.phase != pairFailed || !strings.Contains(e.pairing.note, "button") {
+		t.Fatalf("should give up: %+v", e.pairing)
+	}
+	e.handle(pairMsg{seq: e.pairing.seq, key: "late"})
+	if e.bridge != nil {
+		t.Fatal("a key after giving up is ignored")
+	}
+}
+
+func TestPairingFailsWhenNoBridgeAnswersOrRefuses(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	e := fresh()
+	e.bridge, e.unpaired = nil, true
+	e.apply(Command{Cmd: cmdPair})
+	e.handle(discoverMsg{seq: e.pairing.seq, err: errors.New("timeout")})
+	if e.pairing.phase != pairFailed || !strings.Contains(e.pairing.note, "address") {
+		t.Fatalf("no bridge: %+v", e.pairing)
+	}
+	e.apply(Command{Cmd: cmdPair, Bridge: "10.0.0.9"})
+	e.handle(pairMsg{seq: e.pairing.seq, err: errors.New("connection refused")})
+	if e.pairing.phase != pairFailed || !strings.Contains(e.pairing.note, "refused") {
+		t.Fatalf("refused: %+v", e.pairing)
+	}
+}
+
+func TestCancelledPairingIgnoresItsReplies(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	e := fresh()
+	e.bridge, e.unpaired = nil, true
+	e.apply(Command{Cmd: cmdPair, Bridge: "10.0.0.9"})
+	run := e.pairing.seq
+	e.apply(Command{Cmd: cmdPair, Cancel: true})
+	if e.pairing.phase != "" || e.state().Pairing != "" {
+		t.Fatalf("cancel: %+v", e.pairing)
+	}
+	e.handle(pairMsg{seq: run, key: "k"})
+	e.handle(pairAgainMsg(run))
+	if e.bridge != nil || !e.unpaired || len(rec(e).pairs) != 1 {
+		t.Fatal("the cancelled run's replies should do nothing")
+	}
+}
+
+// TestMain keeps every test's home in a scratch directory: pairing writes
+// the OpenHue configuration, and a test must never touch the real one.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "huelight-test-home")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	os.Setenv("XDG_CONFIG_HOME", "")
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }

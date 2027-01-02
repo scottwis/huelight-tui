@@ -11,7 +11,6 @@ pkgdesc="Philips Hue room controller: a daemon that owns the lights and a termin
 arch=('x86_64' 'aarch64')
 url="https://github.com/scottwis/huelight"
 makedepends=('go')
-optdepends=('openhue-cli: pairs the bridge and writes the configuration this reads')
 # The binary is stripped by the Go linker (-s -w). The host's strip cannot
 # read the other architecture's ELF, so makepkg must not try.
 options=('!strip' '!debug')

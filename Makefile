@@ -1,7 +1,7 @@
 # Version: MAJOR and MINOR are set here; the rest comes from where the build
 # runs. Bump them by editing these two lines.
 MAJOR := 0
-MINOR := 1
+MINOR := 2
 
 GO      ?= go
 BIN     := huelight
