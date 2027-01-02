@@ -24,11 +24,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/muesli/termenv"
@@ -60,20 +62,56 @@ func main() {
 		return
 	}
 	bg := terminalBackground()
-	m := newModel(*room, bg, *setup)
-	// The sender owns bridge writes and reports back through the program;
-	// p exists only after the model does, so it is bound late.
+	// The state machine's I/O comes back through the program, which exists
+	// only after the model does: emit waits for ready before the first Send.
 	var p *tea.Program
-	s := newSender((*Bridge).Set, func(msg tea.Msg) { p.Send(msg) })
-	m.out = s
-	go s.run()
+	ready := make(chan struct{})
+	emit := func(msg tea.Msg) { <-ready; p.Send(msg) }
+	h := &teaHost{emit: emit, snd: newSender((*Bridge).Set, func(msg any) { emit(msg) })}
+	sm := newMachine(h, statePath(), *room, *setup)
+	m := newModel(sm, bg)
+	go h.snd.run()
 	p = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
+	close(ready)
 	_, err := p.Run()
 	os.Stdout.WriteString(pointerSeq("")) // give the terminal its pointer back
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// teaHost runs the state machine's I/O and timers for the terminal picker:
+// the sender takes the edits, reads run in goroutines, and everything
+// comes back as a message to the program.
+type teaHost struct {
+	emit func(tea.Msg)
+	snd  *sender
+}
+
+func (h *teaHost) push(e roomEdit) { h.snd.push(e) }
+
+func (h *teaHost) read(b *Bridge, room string, full bool, gen int) {
+	started := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+		defer cancel()
+		st, err := b.Read(ctx, room, full)
+		h.emit(readMsg{room: room, gen: gen, started: started, st: st, err: err, full: full})
+	}()
+}
+
+func (h *teaHost) rooms(b *Bridge) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+		defer cancel()
+		names, err := b.Rooms(ctx)
+		h.emit(roomsMsg{names: names, err: err})
+	}()
+}
+
+func (h *teaHost) after(d time.Duration, msg any) {
+	time.AfterFunc(d, func() { h.emit(msg) })
 }
 
 // terminalBackground asks the terminal for its background, so the unfilled

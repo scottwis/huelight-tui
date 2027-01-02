@@ -1,20 +1,18 @@
 package main
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"os"
-	"sort"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// The terminal twin of the shell panel: the same colour field, sliders,
-// power buttons, preset grid with keys, undo and redo, and the same state
-// file, so what one picker saves the other shows.
+// The terminal picker: a view of the state machine. It keeps only what is
+// its own (the cursor, a drag, the room list, the key prompt) and draws
+// the state the machine reports; every input becomes a command to it.
+// The machine runs in this process for now; its I/O and timers come back
+// through the program as messages (teaHost, main.go).
 
 type section int
 
@@ -34,40 +32,15 @@ const (
 )
 
 type Model struct {
-	bridge    *Bridge
-	bridgeErr string
-	setup     *setupState // non-nil while pairing with a bridge
-	statePath string
-	byRoom    map[string]RoomPresets // presets of the rooms not shown
+	sm       *machine
+	st       State
+	quitting bool // quit once the bridge has every send
 
-	room      string
-	rooms     []string
+	setup *setupState // non-nil while pairing with a bridge
+	note  string      // shown in place of the status until the next reading lands
+
 	roomOpen  bool
 	roomIndex int
-
-	// What the picker shows: observed, with want laid over it. Edits write
-	// want and reads write observed; nothing writes these directly except
-	// show(), so a read can never take an edit away and an edit never has
-	// to guard against a read.
-	hue, sat, light float64
-	white           bool // the shown colour is the default preset's temperature
-	brightness      int
-	on              bool
-
-	observed lights  // the room as the bridge last reported it
-	want     partial // edits the bridge has not confirmed yet
-
-	reading     bool
-	unreachable bool
-
-	presets    []*Preset
-	defaultKey string
-	undoStack  []Snapshot
-	redoStack  []Snapshot
-	selected   int
-
-	editBase *Snapshot
-	nudgeSeq int
 
 	awaitingKey  bool
 	awaitingSlot int
@@ -76,24 +49,11 @@ type Model struct {
 	cursorSection section
 	cursorIndex   int
 
-	// Sends. An edit bumps editGen and asks for the debounce; when it runs
-	// out, want goes to the sender as one roomEdit stamped with editGen and
-	// the model forgets it until the sentMsg comes back. The sender orders,
-	// merges, paces and retries; nothing here tracks what it is doing.
-	out       outbox
-	editGen   int  // bumped by every edit
-	pushedGen int  // editGen last handed to the sender; a sentMsg with it has confirmed all of want
-	needSend  bool // an edit since the last debounce was scheduled
-	pending   int  // edits handed over and not yet reported
-	quitting  bool // quit once pending is 0
-
-	writeGen     int       // bumped when a send completes; a read begun before that is stale
-	confirmedAt  time.Time // when the bridge last confirmed a send
-	wantFull     bool      // the next read fetches the colour too
-	placeholder  bool      // observed is the room left, until this room is read in full
-	readInFlight bool
-	readRetry    int
-	stateBad     bool // the state file did not parse; back it up before the first save
+	// A preset just moved: when the next state arrives the cursor goes to
+	// where it landed, which a collapsed row may have shifted. Until then
+	// another move would be computed from the old grid, so it waits.
+	follow   *Preset
+	followAt int
 
 	drag          dragKind
 	dragIndex     int
@@ -107,175 +67,28 @@ type Model struct {
 	mouseX        int
 	mouseY        int
 	pointer       string
-	lastSavedAt   time.Time
-	fileMod       time.Time
 	tick          int
 	width, height int
 	bg            RGB
-	status        string
 }
 
 type (
-	startMsg    struct{} // Init cannot change the model, so the first read starts here
-	tickMsg     time.Time
-	debounceMsg struct{} // the debounce after an edit ran out: hand want to the sender
-	settleMsg   int
-	rereadMsg   int // a dropped full read is tried again once sends settle
-	readMsg     struct {
-		room    string
-		gen     int       // writeGen when the read began
-		started time.Time // when it began
-		st      RoomState
-		err     error
-		full    bool
-	}
-	roomsMsg struct {
-		names []string
-		err   error
-	}
+	startMsg struct{} // Init cannot change the model, so the first read starts here
+	tickMsg  time.Time
 )
 
-// lights is a room's colour, brightness and power.
-type lights struct {
-	hue, sat, light float64
-	white           bool // the colour is the default preset's temperature, not an xy colour
-	brightness      int
-	on              bool
-}
-
-// partial is some of a room's lights fields: the edits waiting for the
-// bridge, or the ones a send carried.
-type partial struct {
-	colour, bright, power bool // which fields are set
-	lights                     // white travels with colour
-}
-
-func (p partial) empty() bool { return !p.colour && !p.bright && !p.power }
-
-// onto lays the set fields of p over q: a later edit over an earlier one.
-func (p partial) onto(q partial) partial {
-	if p.colour {
-		q.colour, q.hue, q.sat, q.light, q.white = true, p.hue, p.sat, p.light, p.white
-	}
-	if p.bright {
-		q.bright, q.brightness = true, p.brightness
-	}
-	if p.power {
-		q.power, q.on = true, p.on
-	}
-	return q
-}
-
-// without clears the fields q has set.
-func (p partial) without(q partial) partial {
-	p.colour = p.colour && !q.colour
-	p.white = p.white && p.colour
-	p.bright = p.bright && !q.bright
-	p.power = p.power && !q.power
-	return p
-}
-
-// unsent reports whether an edit has not been handed to the sender yet.
-// want stays until the bridge confirms, so it alone does not say.
-func (m *Model) unsent() bool { return !m.want.empty() && m.editGen != m.pushedGen }
-
-// over lays the set fields of p over l.
-func (p partial) over(l lights) lights {
-	if p.colour {
-		l.hue, l.sat, l.light, l.white = p.hue, p.sat, p.light, p.white
-	}
-	if p.bright {
-		l.brightness = p.brightness
-	}
-	if p.power {
-		l.on = p.on
-	}
-	return l
-}
-
-// settleAfterSend is how long after a confirmed send a read may still
-// report the state from before it; such reads are discarded.
-const settleAfterSend = 1500 * time.Millisecond
-
-func newModel(room string, bg RGB, forceSetup bool) Model {
+func newModel(sm *machine, bg RGB) Model {
 	m := Model{
-		statePath:  statePath(),
-		observed:   lights{hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true},
-		selected:   -1,
+		sm:         sm,
 		sliderDrag: -1,
 		hoverSlot:  -1,
-		wantFull:   true,
 		bg:         bg,
 	}
-	m.show()
-	st, err := loadStateFile(m.statePath)
-	if err != nil {
-		if _, statErr := os.Stat(m.statePath); statErr == nil {
-			m.stateBad = true
-		}
-	}
-	m.applyFile(st)
-	if m.room == "" {
-		// No room named: take Basement, or the first room the file has.
-		pick := "Basement"
-		if _, ok := m.byRoom[pick]; !ok && len(m.byRoom) > 0 {
-			keys := make([]string, 0, len(m.byRoom))
-			for k := range m.byRoom {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			pick = keys[0]
-		}
-		m.room = pick
-		if next, ok := m.byRoom[pick]; ok {
-			delete(m.byRoom, pick)
-			m.presets, m.defaultKey = normalizePresets(next.Presets), next.DefaultKey
-		}
-	}
-	if room != "" && room != m.room {
-		m.switchRoom(room)
-	}
-	m.rooms = []string{m.room}
-	if fi, err := os.Stat(m.statePath); err == nil {
-		m.fileMod = fi.ModTime()
-	}
-	b, err := newBridge()
-	switch {
-	case forceSetup || errors.Is(err, errNoConfig):
+	m.st = sm.state()
+	if m.st.Bridge == bridgeUnpaired {
 		m.setup = newSetup()
-	case err != nil:
-		m.bridgeErr = err.Error()
-		m.unreachable = true
-	default:
-		m.bridge = b
 	}
-	m.selected = m.findPreset(m.hue, m.sat, m.light)
 	return m
-}
-
-func (m *Model) applyFile(st StateFile) {
-	room := st.Room
-	if room == "" {
-		room = m.room
-	}
-	m.byRoom = map[string]RoomPresets{}
-	for k, v := range st.Rooms {
-		if k != room {
-			m.byRoom[k] = v
-		}
-	}
-	st.Room = room
-	cur := st.current()
-	m.presets = cur.Presets
-	m.defaultKey = cur.DefaultKey
-	m.undoStack = st.Undo
-	m.redoStack = st.Redo
-	if room != m.room {
-		m.enterRoom(room)
-	}
-	if m.cursorSection == secPreset && m.cursorIndex >= len(m.presets) {
-		m.cursorIndex = len(m.presets) - 1
-	}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -283,7 +96,7 @@ func (m Model) Init() tea.Cmd {
 		return tea.Batch(discoverCmd(), tickCmd())
 	}
 	// Init has a value receiver, so a read started here would not be
-	// recorded as in flight; Update starts it on the live model instead.
+	// recorded as in flight; Update starts it on the live machine instead.
 	return tea.Batch(func() tea.Msg { return startMsg{} }, tickCmd())
 }
 
@@ -291,381 +104,69 @@ func tickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
+// send hands a command to the state machine.
+func (m *Model) send(c Command) { m.sm.apply(c) }
+
 // ---- Presets ----
 
-func (m *Model) presetAt(i int) *Preset {
-	if i == 0 {
-		return &defaultPreset
-	}
-	if i < 0 || i >= len(m.presets) {
-		return nil
-	}
-	return m.presets[i]
-}
-
-func (m *Model) samePreset(p *Preset, h, s, l float64) bool {
-	if p == nil {
-		return false
-	}
-	if p.B != nil && abs(float64(*p.B-m.brightness)) > 1 {
-		return false
-	}
-	dh := abs(p.H - h)
-	if 360-dh < dh {
-		dh = 360 - dh
-	}
-	return (dh <= 1.5 || p.S < 0.02) && abs(p.S-s) <= 0.015 && abs(p.L-l) <= 0.015
-}
-
-func abs(v float64) float64 {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-func (m *Model) findPreset(h, s, l float64) int {
-	for i := range m.presets {
-		if m.samePreset(m.presetAt(i), h, s, l) {
-			return i
-		}
-	}
-	return -1
-}
+func (m *Model) presetAt(i int) *Preset { return m.st.presetAt(i) }
 
 func (m *Model) keyFor(i int) string {
-	if i == 0 {
-		return m.defaultKey
-	}
 	if p := m.presetAt(i); p != nil {
 		return p.Key
 	}
 	return ""
 }
 
-func (m *Model) slotForKey(key string) int {
-	if key == "" {
-		return -1
-	}
-	for i := range m.presets {
-		if m.keyFor(i) == key {
-			return i
-		}
-	}
-	return -1
-}
-
 // ---- Colour, brightness and power ----
 
-// show derives what the picker displays: the bridge's state with the
-// unconfirmed edits over it. It is the only writer of those fields.
-func (m *Model) show() {
-	// Colour and brightness waiting for the next On are moot once the
-	// lights are on without them: an Off that failed, or something else
-	// turning them on.
-	if m.observed.on && !m.want.power {
-		m.want.colour, m.want.white, m.want.bright = false, false, false
-	}
-	l := m.want.over(m.observed)
-	m.hue, m.sat, m.light, m.white, m.brightness, m.on = l.hue, l.sat, l.light, l.white, l.brightness, l.on
+func (m *Model) setHsl(h, s, l float64) {
+	m.send(Command{Cmd: cmdHsl, H: wrapHue(h), S: clamp(s, 0, 1), L: clamp(l, 0, 1)})
 }
 
-// edited records that want changed and shows it.
-func (m *Model) edited() {
-	m.editGen++
-	m.needSend = true
-	m.show()
+func (m *Model) setBrightness(v int) {
+	m.send(Command{Cmd: cmdBrightness, Brightness: int(clamp(float64(v), 1, 100))})
 }
 
-func (m *Model) setHsl(h, s, l float64, fromPreset bool) {
-	m.want.colour, m.want.white = true, false
-	m.want.hue, m.want.sat, m.want.light = wrapHue(h), clamp(s, 0, 1), clamp(l, 0, 1)
-	m.want.power, m.want.on = true, true // an edit turns the lights on, and supersedes a queued Off
-	m.edited()
-	if !fromPreset {
-		m.selected = m.findPreset(m.hue, m.sat, m.light)
-	}
-}
+func (m *Model) setPower(on bool) { m.send(Command{Cmd: cmdPower, On: on}) }
 
-func (m *Model) setBrightness(v int, fromPreset bool) {
-	m.want.bright = true
-	m.want.brightness = int(clamp(float64(v), 1, 100))
-	m.want.power, m.want.on = true, true
-	m.edited()
-	if !fromPreset {
-		m.selected = m.findPreset(m.hue, m.sat, m.light)
-	}
-}
-
-// setPower turns the lights on or off. Colour and brightness edits stay
-// in want while off: they are shown, and sent with the next On.
-func (m *Model) setPower(on bool) {
-	m.want.power, m.want.on = true, on
-	m.edited()
-}
-
+// nudge moves the slider under the cursor by one step, ten with big, from
+// the value it shows: the mapping from a key to a value is the picker's.
 func (m *Model) nudge(dx int, big bool) {
-	step := 1.0
+	step := float64(dx)
 	if big {
-		step = 10
+		step *= 10
 	}
 	switch m.cursorIndex {
 	case 0:
-		m.setHsl(m.hue+float64(dx)*step, m.sat, m.light, false)
+		m.setHsl(m.st.Hue+step, m.st.Sat, m.st.Light)
 	case 1:
-		m.setHsl(m.hue, m.sat+float64(dx)*step/100, m.light, false)
+		m.setHsl(m.st.Hue, m.st.Sat+step/100, m.st.Light)
 	case 2:
-		m.setHsl(m.hue, m.sat, m.light+float64(dx)*step/100, false)
+		m.setHsl(m.st.Hue, m.st.Sat, m.st.Light+step/100)
 	default:
-		m.setBrightness(m.brightness+dx*int(step), false)
+		m.setBrightness(m.st.Brightness + int(step))
 	}
 }
 
-// ---- History ----
+func (m *Model) applyPreset(i int) { m.send(Command{Cmd: cmdPreset, Slot: i}) }
+func (m *Model) storePreset(i int) { m.send(Command{Cmd: cmdStore, Slot: i}) }
+func (m *Model) clearPreset(i int) { m.send(Command{Cmd: cmdClear, Slot: i}) }
 
-func (m *Model) snapshot() Snapshot {
-	ps := make([]*Preset, len(m.presets))
-	for i, p := range m.presets {
-		ps[i] = p.clone()
-	}
-	dk, h, s, l, b, on := m.defaultKey, m.hue, m.sat, m.light, m.brightness, m.on
-	return Snapshot{Room: m.room, Presets: ps, DefaultKey: &dk, H: &h, S: &s, L: &l, White: m.white, Brightness: &b, On: &on}
-}
-
-func (m *Model) beginEdit() {
-	if m.editBase == nil {
-		snap := m.snapshot()
-		m.editBase = &snap
-	}
-}
-
-func (m *Model) endEdit() {
-	if m.editBase == nil {
+// movePreset asks for the move. With follow, the cursor goes to the
+// preset once the machine says where it landed (the keyboard move).
+func (m *Model) movePreset(from, to int, follow bool) {
+	p := m.presetAt(from)
+	if p == nil || to <= 0 || to >= len(m.st.Presets) || from == to {
 		return
 	}
-	before := *m.editBase
-	m.editBase = nil
-	if before.equal(m.snapshot()) {
-		return
-	}
-	m.undoStack = append(m.undoStack, before)
-	if len(m.undoStack) > historyLimit {
-		m.undoStack = m.undoStack[len(m.undoStack)-historyLimit:]
-	}
-	m.redoStack = []Snapshot{}
-	m.saveState()
-}
-
-func (m *Model) edit(change func()) {
-	m.endEdit() // a slider nudge still settling is its own step, not part of this one
-	m.beginEdit()
-	change()
-	m.endEdit()
-}
-
-// applySnapshot restores a step. One taken in another room switches back to
-// that room and reports true: the caller reads that room's lights instead of
-// sending the snapshot's colour to them.
-func (m *Model) applySnapshot(snap Snapshot) bool {
-	if snap.Room != "" && snap.Room != m.room {
-		m.switchRoom(snap.Room)
-		m.presets = normalizePresets(snap.Presets)
-		if snap.DefaultKey != nil {
-			m.defaultKey = *snap.DefaultKey
+	if follow {
+		if from == 0 {
+			p = &Preset{H: defaultPreset.H, S: defaultPreset.S, L: defaultPreset.L, B: intp(*defaultPreset.B)}
 		}
-		if m.cursorSection == secPreset && m.cursorIndex >= len(m.presets) {
-			m.cursorIndex = len(m.presets) - 1
-		}
-		return true
+		m.follow, m.followAt = p.clone(), to
 	}
-	m.presets = normalizePresets(snap.Presets)
-	if snap.DefaultKey != nil {
-		m.defaultKey = *snap.DefaultKey
-	}
-	on := m.on
-	if snap.On != nil {
-		on = *snap.On
-	}
-	// An off step keeps its colour and brightness too: shown now, and sent
-	// when the lights next go on.
-	m.want = partial{}
-	m.want.power, m.want.on = true, on
-	if snap.H != nil && snap.S != nil && snap.L != nil {
-		m.want.colour = true
-		m.want.hue, m.want.sat, m.want.light, m.want.white = *snap.H, *snap.S, *snap.L, snap.White
-	}
-	if snap.Brightness != nil {
-		m.want.bright = true
-		m.want.brightness = *snap.Brightness
-	}
-	m.edited()
-	m.selected = m.findPreset(m.hue, m.sat, m.light)
-	if m.cursorSection == secPreset && m.cursorIndex >= len(m.presets) {
-		m.cursorIndex = len(m.presets) - 1
-	}
-	return false
-}
-
-// afterHistory is what follows an undo or redo: a read of the room it moved
-// to, or the send of the colour it restored.
-func (m *Model) afterHistory(roomChanged bool) tea.Cmd {
-	if roomChanged {
-		m.reading = true
-		return m.readCmd(true)
-	}
-	return nil
-}
-
-func (m *Model) undo() tea.Cmd {
-	m.endEdit()
-	if len(m.undoStack) == 0 {
-		return nil
-	}
-	m.redoStack = append(m.redoStack, m.snapshot())
-	if len(m.redoStack) > historyLimit {
-		m.redoStack = m.redoStack[len(m.redoStack)-historyLimit:]
-	}
-	snap := m.undoStack[len(m.undoStack)-1]
-	m.undoStack = m.undoStack[:len(m.undoStack)-1]
-	moved := m.applySnapshot(snap)
-	m.saveState()
-	return m.afterHistory(moved)
-}
-
-func (m *Model) redo() tea.Cmd {
-	m.endEdit()
-	if len(m.redoStack) == 0 {
-		return nil
-	}
-	m.undoStack = append(m.undoStack, m.snapshot())
-	if len(m.undoStack) > historyLimit {
-		m.undoStack = m.undoStack[len(m.undoStack)-historyLimit:]
-	}
-	snap := m.redoStack[len(m.redoStack)-1]
-	m.redoStack = m.redoStack[:len(m.redoStack)-1]
-	moved := m.applySnapshot(snap)
-	m.saveState()
-	return m.afterHistory(moved)
-}
-
-func (m *Model) saveState() {
-	if m.stateBad {
-		// Never write over a file that did not parse; keep it beside.
-		_ = os.Rename(m.statePath, m.statePath+".bad-"+time.Now().Format("20060102-150405"))
-		m.stateBad = false
-	} else if fi, err := os.Stat(m.statePath); err == nil && !fi.ModTime().Equal(m.fileMod) {
-		// The panel wrote since this process last read the file: take its
-		// other rooms rather than writing stale ones over them.
-		if st, err := loadStateFile(m.statePath); err == nil {
-			if m.byRoom == nil {
-				m.byRoom = map[string]RoomPresets{}
-			}
-			for k, v := range st.Rooms {
-				if k != m.room {
-					m.byRoom[k] = v
-				}
-			}
-		}
-	}
-	rooms := map[string]RoomPresets{}
-	for k, v := range m.byRoom {
-		rooms[k] = v
-	}
-	rooms[m.room] = RoomPresets{Presets: m.presets, DefaultKey: m.defaultKey}
-	st := StateFile{Room: m.room, Rooms: rooms, Undo: m.undoStack, Redo: m.redoStack}
-	if err := saveStateFile(m.statePath, st); err != nil {
-		m.status = "could not save presets: " + err.Error()
-		return
-	}
-	m.lastSavedAt = time.Now()
-	if fi, err := os.Stat(m.statePath); err == nil {
-		m.fileMod = fi.ModTime()
-	}
-}
-
-// ---- Slot edits ----
-
-func (m *Model) commitPresets(next []*Preset, nextDefaultKey *string) {
-	m.edit(func() {
-		if nextDefaultKey != nil {
-			m.defaultKey = *nextDefaultKey
-		}
-		m.presets = normalizePresets(next)
-		m.selected = m.findPreset(m.hue, m.sat, m.light)
-		if m.cursorSection == secPreset {
-			m.cursorIndex = int(clamp(float64(m.cursorIndex), 0, float64(len(m.presets)-1)))
-		}
-	})
-	m.saveState()
-}
-
-func (m *Model) copyPresets() []*Preset {
-	next := make([]*Preset, len(m.presets))
-	for i, p := range m.presets {
-		next[i] = p.clone()
-	}
-	return next
-}
-
-func (m *Model) storePreset(i int) {
-	if i <= 0 || i >= len(m.presets) {
-		return
-	}
-	next := m.copyPresets()
-	p := &Preset{H: round1(m.hue), S: round3(m.sat), L: round3(m.light), B: intp(m.brightness)}
-	if next[i] != nil {
-		p.Key = next[i].Key
-	}
-	next[i] = p
-	m.commitPresets(next, nil)
-	if j := m.indexOf(p, i); j >= 0 {
-		m.selected = j // the slot just stored, not the first with this colour
-	}
-}
-
-func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
-func round3(v float64) float64 { return float64(int(v*1000+0.5)) / 1000 }
-
-func (m *Model) clearPreset(i int) {
-	if i <= 0 || i >= len(m.presets) || m.presets[i] == nil {
-		return
-	}
-	next := m.copyPresets()
-	next[i] = nil
-	m.commitPresets(next, nil)
-}
-
-// movePreset moves (or, from the default slot, copies) a preset and
-// returns it, so the caller can find where it landed.
-func (m *Model) movePreset(from, to int) *Preset {
-	if to <= 0 || to >= len(m.presets) || from == to || from < 0 || from >= len(m.presets) {
-		return nil
-	}
-	next := m.copyPresets()
-	if from == 0 {
-		next[to] = &Preset{H: defaultPreset.H, S: defaultPreset.S, L: defaultPreset.L, B: intp(*defaultPreset.B)}
-	} else {
-		if next[from] == nil {
-			return nil
-		}
-		next[from], next[to] = next[to], next[from]
-	}
-	moved := next[to]
-	m.commitPresets(next, nil)
-	return moved
-}
-
-func (m *Model) applyPreset(i int) {
-	p := m.presetAt(i)
-	if p == nil {
-		return
-	}
-	m.setHsl(p.H, p.S, p.L, true)
-	m.want.white = i == 0 // the default preset is a colour temperature, whatever is selected by send time
-	if p.B != nil {
-		m.setBrightness(*p.B, true)
-	}
-	m.selected = i
+	m.send(Command{Cmd: cmdMove, Slot: from, To: to})
 }
 
 // ---- Preset keys ----
@@ -674,41 +175,10 @@ func (m *Model) keyTarget() int {
 	if m.cursorActive && m.cursorSection == secPreset && m.presetAt(m.cursorIndex) != nil {
 		return m.cursorIndex
 	}
-	if m.selected >= 0 && m.presetAt(m.selected) != nil {
-		return m.selected
+	if m.st.Selected >= 0 && m.presetAt(m.st.Selected) != nil {
+		return m.st.Selected
 	}
 	return -1
-}
-
-func (m *Model) assignKey(i int, key string) {
-	if i < 0 || i >= len(m.presets) || m.presetAt(i) == nil {
-		return
-	}
-	if key != "" && !allowedKey(key) {
-		return
-	}
-	next := m.copyPresets()
-	nextDefault := m.defaultKey
-	for j := 1; j < len(next); j++ {
-		if next[j] == nil {
-			continue
-		}
-		k := next[j].Key
-		if k == key {
-			k = ""
-		}
-		if j == i {
-			k = key
-		}
-		next[j].Key = k
-	}
-	if nextDefault == key {
-		nextDefault = ""
-	}
-	if i == 0 {
-		nextDefault = key
-	}
-	m.commitPresets(next, &nextDefault)
 }
 
 func (m *Model) beginKeyAssign() {
@@ -724,9 +194,9 @@ func (m *Model) finishKeyAssign(t string) {
 	target := m.awaitingSlot
 	m.awaitingSlot = -1
 	if t == "." {
-		m.assignKey(target, "")
+		m.send(Command{Cmd: cmdKey, Slot: target})
 	} else if allowedKey(t) {
-		m.assignKey(target, t)
+		m.send(Command{Cmd: cmdKey, Slot: target, Key: t})
 	}
 }
 
@@ -738,33 +208,16 @@ func (m *Model) cancelKeyAssign() bool {
 	return true
 }
 
-// A preset key applies its preset; pressing it again changes nothing.
+// pressKey applies the preset with that key, if any has it.
 func (m *Model) pressKey(key string) bool {
-	i := m.slotForKey(key)
-	if i < 0 {
-		return false
+	for i := range m.st.Presets {
+		if m.keyFor(i) == key && m.presetAt(i) != nil {
+			m.pointAt(secPreset, i)
+			m.applyPreset(i)
+			return true
+		}
 	}
-	m.pointAt(secPreset, i)
-	// The key of the preset already showing is a no-op, unless the lights
-	// are off: then it turns them on with that preset, as a click would.
-	if m.selected != i || !m.on {
-		m.edit(func() { m.applyPreset(i) })
-	}
-	return true
-}
-
-// quit records an open edit step and sends what the debounce still holds
-// before the program ends, so the lights match what the screen showed.
-func (m *Model) quit() tea.Cmd {
-	m.endEdit()
-	m.push()
-	if m.pending > 0 {
-		// onSent quits once the bridge has everything.
-		m.quitting = true
-		m.status = "sending…"
-		return nil
-	}
-	return tea.Quit
+	return false
 }
 
 // ---- Cursor ----
@@ -786,7 +239,6 @@ func (m *Model) moveCursor(dx, dy int, big bool) {
 		}
 	case secSlider:
 		if dx != 0 {
-			m.beginEdit()
 			m.nudge(dx, big)
 			return
 		}
@@ -815,68 +267,42 @@ func (m *Model) moveCursor(dx, dy int, big bool) {
 		}
 	default:
 		if dx != 0 {
-			m.cursorIndex = int(clamp(float64(m.cursorIndex+dx), 0, float64(len(m.presets)-1)))
+			m.cursorIndex = int(clamp(float64(m.cursorIndex+dx), 0, float64(len(m.st.Presets)-1)))
 		} else if dy < 0 {
 			if m.cursorIndex < cols {
 				m.pointAt(secPower, m.powerIndex())
 			} else {
 				m.cursorIndex -= cols
 			}
-		} else if m.cursorIndex+cols < len(m.presets) {
+		} else if m.cursorIndex+cols < len(m.st.Presets) {
 			m.cursorIndex += cols
 		}
 	}
 }
 
 func (m *Model) powerIndex() int {
-	if m.on {
+	if m.st.On {
 		return 0
 	}
 	return 1
 }
 
 func (m *Model) shiftPreset(dx, dy int) {
-	if !m.cursorActive || m.cursorSection != secPreset {
+	if !m.cursorActive || m.cursorSection != secPreset || m.follow != nil {
 		return
 	}
 	from := m.cursorIndex
-	if from <= 0 || m.presets[from] == nil {
+	if from <= 0 || m.presetAt(from) == nil {
 		return
 	}
 	to := from + dx
 	if dx == 0 {
 		to = from + dy*presetColumns
 	}
-	if to <= 0 || to >= len(m.presets) {
+	if to <= 0 || to >= len(m.st.Presets) {
 		return
 	}
-	if moved := m.movePreset(from, to); moved != nil {
-		// Rows left empty are dropped, so the preset may not sit at `to`.
-		if i := m.indexOf(moved, to); i >= 0 {
-			m.cursorIndex = i
-			return
-		}
-	}
-	m.cursorIndex = int(clamp(float64(to), 0, float64(len(m.presets)-1)))
-}
-
-// indexOf finds where a preset put at slot `at` landed: commits copy the
-// presets and drop empty rows, so it is at `at` or above it. -1 if gone.
-func (m *Model) indexOf(p *Preset, at int) int {
-	if at >= len(m.presets) {
-		at = len(m.presets) - 1
-	}
-	for i := at; i >= 1; i-- {
-		q := m.presets[i]
-		if q == nil || q.Key != p.Key || q.H != p.H || q.S != p.S || q.L != p.L {
-			continue
-		}
-		if (q.B == nil) != (p.B == nil) || (q.B != nil && *q.B != *p.B) {
-			continue
-		}
-		return i
-	}
-	return -1
+	m.movePreset(from, to, true)
 }
 
 func (m *Model) activateCursor() {
@@ -887,14 +313,10 @@ func (m *Model) activateCursor() {
 	case secRoom:
 		m.toggleRoomList()
 	case secPower:
-		idx := m.cursorIndex
-		m.edit(func() { m.setPower(idx == 0) })
+		m.setPower(m.cursorIndex == 0)
 	case secPreset:
 		if m.presetAt(m.cursorIndex) != nil {
-			i := m.cursorIndex
-			if m.selected != i || !m.on {
-				m.edit(func() { m.applyPreset(i) })
-			}
+			m.applyPreset(m.cursorIndex)
 		} else {
 			m.storePreset(m.cursorIndex)
 		}
@@ -907,191 +329,59 @@ func (m *Model) deleteAtCursor() {
 	}
 }
 
+// clampCursor keeps the cursor inside the grid the state has now.
+func (m *Model) clampCursor() {
+	if m.cursorSection == secPreset && m.cursorIndex >= len(m.st.Presets) {
+		m.cursorIndex = len(m.st.Presets) - 1
+	}
+}
+
 // ---- Rooms ----
 
 func (m *Model) toggleRoomList() {
 	m.roomOpen = !m.roomOpen
 	if m.roomOpen {
 		m.roomIndex = 0
-		for i, r := range m.rooms {
-			if r == m.room {
+		for i, r := range m.st.Rooms {
+			if r == m.st.Room {
 				m.roomIndex = i
 			}
 		}
 	}
 }
 
-// setRoom changes rooms as one undo step and reads the new room's lights.
-func (m *Model) setRoom(name string) tea.Cmd {
-	if name == "" || name == m.room {
+func (m *Model) setRoom(name string) {
+	if name != "" && name != m.st.Room {
+		m.send(Command{Cmd: cmdRoom, Room: name})
+	}
+}
+
+// quit records an open edit step and sends what the debounce still holds
+// before the program ends, so the lights match what the screen showed.
+func (m *Model) quit() tea.Cmd {
+	m.sm.quit()
+	if m.sm.pending > 0 {
+		// Update quits once the bridge has everything.
+		m.quitting = true
 		return nil
 	}
-	m.edit(func() { m.switchRoom(name) })
-	m.reading = true
-	return m.readCmd(true)
-}
-
-// switchRoom shows another room's presets, recording and saving nothing.
-func (m *Model) switchRoom(name string) {
-	if m.byRoom == nil {
-		m.byRoom = map[string]RoomPresets{}
-	}
-	m.byRoom[m.room] = RoomPresets{Presets: m.presets, DefaultKey: m.defaultKey}
-	m.enterRoom(name) // sends the old room's pending edits first
-	next := m.byRoom[name]
-	delete(m.byRoom, name)
-	m.presets = normalizePresets(next.Presets)
-	m.defaultKey = next.DefaultKey
-	if m.cursorSection == secPreset && m.cursorIndex >= len(m.presets) {
-		m.cursorIndex = len(m.presets) - 1
-	}
-}
-
-// enterRoom forgets the bridge state of the room left: its edits, and the
-// send it may still have in flight. What is shown stays until the new room
-// is read, which the caller asks for.
-func (m *Model) enterRoom(name string) {
-	m.push() // edits still inside the debounce go to the room they were made in
-	m.room = name
-	m.observed = m.want.over(m.observed) // what to show until the room is read
-	m.placeholder = true
-	m.want = partial{}
-	m.editGen++
-	// confirmedAt is kept: it guards the bridge's lag after the last send,
-	// which a bounce back into that room must still respect.
-	m.selected = -1
-	m.wantFull = true
-	m.show()
-}
-
-// presetNear is the saved preset a reading is of: its colour, or that
-// colour as the bridge's gamut gives it back; -1 if none.
-func (m *Model) presetNear(h, s, l float64) int {
-	for i := 1; i < len(m.presets); i++ {
-		p := m.presets[i]
-		if p == nil {
-			continue
-		}
-		c := lights{hue: p.H, sat: p.S, light: p.L}
-		if sameColour(h, s, l, c) || sameColour(h, s, l, roundTrip(c)) {
-			return i
-		}
-	}
-	return -1
-}
-
-// isDefaultMirek reports whether a light's colour temperature is the
-// default preset's; the bridge may land a step or two away.
-func isDefaultMirek(mirek int) bool {
-	return mirek > 0 && mirek >= defaultMirek-5 && mirek <= defaultMirek+5
-}
-
-// ---- Bridge I/O ----
-
-// scheduleSend runs the debounce after an edit; more edits inside it go
-// with it. The Update wrapper starts it once per edit, so pointer motion
-// cannot keep pushing the send back.
-func scheduleSend() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return debounceMsg{} })
-}
-
-// push hands want to the sender. want stays until the bridge confirms it,
-// so what is shown never falls back to the old state in between.
-func (m *Model) push() {
-	if !m.unsent() {
-		return
-	}
-	m.pushedGen = m.editGen
-	if m.out == nil || m.bridge == nil {
-		// No bridge: the edit is its own confirmation.
-		m.observed = m.want.over(m.observed)
-		m.want = partial{}
-		m.show()
-		return
-	}
-	m.pending++
-	m.out.push(roomEdit{room: m.room, want: m.want, gen: m.editGen, via: m.bridge})
-}
-
-// readCmd reads the room. A full read asked for while another read is in
-// flight is remembered and done by the next read. Each reply carries what
-// it needs to be judged stale: its room and the send generation it saw.
-func (m *Model) readCmd(full bool) tea.Cmd {
-	m.wantFull = m.wantFull || full
-	if m.bridge == nil || m.readInFlight {
-		return nil
-	}
-	m.readInFlight = true
-	bridge, room, f, gen := m.bridge, m.room, m.wantFull, m.writeGen
-	started := time.Now()
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		st, err := bridge.Read(ctx, room, f)
-		return readMsg{room: room, gen: gen, started: started, st: st, err: err, full: f}
-	}
-}
-
-// current reports whether a reply describes the room as it is now: the
-// room shown, no send confirmed since the read began, and begun long
-// enough after the last confirmed send for the bridge to report it.
-func (m *Model) current(msg readMsg) bool {
-	return msg.room == m.room && msg.gen == m.writeGen &&
-		(m.confirmedAt.IsZero() || msg.started.After(m.confirmedAt.Add(settleAfterSend)))
-}
-
-// roundTrip is l's colour as the bridge would report it back.
-func roundTrip(l lights) lights {
-	x, y := rgbToXY(hslToRGB(l.hue, l.sat, l.light))
-	l.hue, l.sat, l.light = rgbToHSL(xyToRGB(x, y, 1))
-	return l
-}
-
-func sameColour(h, s, l float64, o lights) bool {
-	dh := abs(h - o.hue)
-	if 360-dh < dh {
-		dh = 360 - dh
-	}
-	return (dh <= 1.5 || s < 0.02) && abs(s-o.sat) <= 0.02 && abs(l-o.light) <= 0.02
-}
-
-// rereadCmd tries a full read again once sends have settled.
-func (m *Model) rereadCmd() tea.Cmd {
-	m.readRetry++
-	seq := m.readRetry
-	return tea.Tick(settleAfterSend, func(time.Time) tea.Msg { return rereadMsg(seq) })
-}
-
-func (m *Model) roomsCmd() tea.Cmd {
-	if m.bridge == nil {
-		return nil
-	}
-	bridge := m.bridge
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		names, err := bridge.Rooms(ctx)
-		return roomsMsg{names: names, err: err}
-	}
-}
-
-func (m *Model) settleCmd() tea.Cmd {
-	m.nudgeSeq++
-	seq := m.nudgeSeq
-	return tea.Tick(700*time.Millisecond, func(time.Time) tea.Msg { return settleMsg(seq) })
+	return tea.Quit
 }
 
 // ---- Update ----
 
+// Update handles the input, then takes the machine's state as it now is.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	mm, cmd := m.update(msg)
 	nm, ok := mm.(Model)
-	if ok && nm.needSend {
-		// An edit happened in there: start its debounce, once.
-		nm.needSend = false
-		return nm, tea.Batch(cmd, scheduleSend())
+	if !ok {
+		return mm, cmd
 	}
-	return mm, cmd
+	nm.refresh()
+	if nm.quitting && !nm.st.Pending {
+		return nm, tea.Quit
+	}
+	return nm, cmd
 }
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1100,39 +390,18 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case startMsg:
-		return m, tea.Batch(m.readCmd(true), m.roomsCmd())
+		m.sm.start()
+		return m, nil
 	case tickMsg:
-		return m.onTick()
-	case debounceMsg:
-		m.push()
-		return m, nil
-	case settleMsg:
-		if int(msg) == m.nudgeSeq {
-			m.endEdit()
+		m.tick++
+		m.sm.checkFile() // the panel may have written the shared file
+		if m.tick%5 == 0 {
+			// Colour too every half minute, so changes made elsewhere show.
+			m.sm.poll(m.tick%30 == 0)
 		}
-		return m, nil
-	case sentMsg:
-		return m.onSent(msg)
-	case rereadMsg:
-		if int(msg) == m.readRetry && m.wantFull {
-			return m, m.readCmd(true)
-		}
-		return m, nil
-	case readMsg:
-		return m.onRead(msg)
-	case roomsMsg:
-		if msg.err == nil && len(msg.names) > 0 {
-			m.rooms = msg.names
-			found := false
-			for _, r := range m.rooms {
-				if r == m.room {
-					found = true
-				}
-			}
-			if !found {
-				m.rooms = append([]string{m.room}, m.rooms...)
-			}
-		}
+		return m, tickCmd()
+	case sentMsg, readMsg, roomsMsg, debounceMsg, settleMsg, rereadMsg:
+		m.sm.handle(msg)
 		return m, nil
 	case discoverMsg, pairMsg:
 		if m.setup != nil {
@@ -1153,132 +422,19 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// onSent takes the bridge's answer to a send. On success the bridge now
-// has what was sent, so observed takes it, and want is clear unless an
-// edit came in meanwhile, in which case the queued send carries it all.
-func (m Model) onSent(msg sentMsg) (tea.Model, tea.Cmd) {
-	m.pending--
-	m.unreachable = msg.err != nil
-	if msg.err != nil {
-		m.status = "bridge: " + msg.err.Error()
-		// The bridge did not take it (nor its retry). Nothing on it changed,
-		// so reads in flight stay current. With nothing edited since, drop
-		// what was sent so the display shows what the bridge has; an edit
-		// made since is carried by its own push, and another room's edits
-		// are not touched.
-		if msg.room == m.room && m.editGen == msg.gen {
-			m.want = m.want.without(msg.carried)
-			m.show()
-			m.selected = m.findPreset(m.hue, m.sat, m.light) // the preset it tried is not on
+// refresh takes the machine's state and fits the cursor to it.
+func (m *Model) refresh() {
+	m.st = m.sm.state()
+	if !m.st.Reading {
+		m.note = ""
+	}
+	if m.follow != nil {
+		if i := indexOf(m.st.Presets, m.follow, m.followAt); i >= 0 {
+			m.cursorIndex = i
 		}
-	} else {
-		m.status = ""
-		m.writeGen++
-		m.confirmedAt = time.Now()
-		if msg.room == m.room {
-			m.observed = msg.carried.over(m.observed)
-			if m.editGen == msg.gen {
-				m.want = m.want.without(msg.carried)
-			}
-			m.show()
-		}
+		m.follow = nil
 	}
-	if m.quitting && m.pending == 0 {
-		return m, tea.Quit
-	}
-	return m, nil
-}
-
-// onRead takes a reading of the room. It writes only observed, so it can
-// never take an edit away, and only when it describes the room as it is
-// now; what is shown follows through show().
-func (m Model) onRead(msg readMsg) (tea.Model, tea.Cmd) {
-	m.readInFlight = false
-	if msg.room != m.room {
-		// The picker moved on; read where it is now.
-		return m, m.readCmd(m.wantFull)
-	}
-	m.reading = false
-	if msg.err != nil {
-		m.unreachable = true
-		m.status = "bridge: " + msg.err.Error()
-		if m.wantFull {
-			return m, m.rereadCmd()
-		}
-		return m, nil
-	}
-	m.unreachable = false
-	m.status = ""
-	if !m.current(msg) {
-		// A send got in while the read was out; the reading may predate it.
-		if m.wantFull {
-			return m, m.rereadCmd()
-		}
-		return m, nil
-	}
-	m.observed.on = msg.st.On
-	if msg.st.Brightness > 0 {
-		m.observed.brightness = int(clamp(float64(msg.st.Brightness), 1, 100))
-	}
-	if msg.full {
-		if isDefaultMirek(msg.st.Mirek) {
-			// The lights are at the default preset's temperature: show its
-			// colour exactly, whatever xy the bridge renders it as.
-			d := m.presetAt(0)
-			m.observed.hue, m.observed.sat, m.observed.light, m.observed.white = d.H, d.S, d.L, true
-		} else if msg.st.HasXY {
-			h, s, l := rgbToHSL(xyToRGB(msg.st.X, msg.st.Y, 1))
-			// The bridge's gamut moves a colour a little on the way back,
-			// so a reading that is just observed's own round trip is not a
-			// change; keeping observed exact stops the sliders drifting. A
-			// placeholder from another room is no such thing.
-			if m.placeholder || m.observed.white || !sameColour(h, s, l, roundTrip(m.observed)) {
-				if i := m.presetNear(h, s, l); i > 0 {
-					// A reading that is a preset's own round trip is that preset.
-					p := m.presets[i]
-					h, s, l = p.H, p.S, p.L
-				}
-				m.observed.hue, m.observed.sat, m.observed.light, m.observed.white = h, s, l, false
-			}
-		}
-		m.placeholder = false
-		m.wantFull = false // the colour is current, or the room has none
-	}
-	before := lights{m.hue, m.sat, m.light, m.white, m.brightness, m.on}
-	m.show()
-	if (lights{m.hue, m.sat, m.light, m.white, m.brightness, m.on}) != before || (msg.full && m.selected < 0) {
-		// Presets match on brightness too, so a change made elsewhere can
-		// select or deselect one; and a room just entered has none yet.
-		m.selected = m.findPreset(m.hue, m.sat, m.light)
-	}
-	if m.wantFull && !msg.full {
-		return m, m.readCmd(true) // asked for while a partial read was out
-	}
-	return m, nil
-}
-
-func (m Model) onTick() (tea.Model, tea.Cmd) {
-	m.tick++
-	var cmds []tea.Cmd
-	cmds = append(cmds, tickCmd())
-	// The panel may have written the shared file; take its changes.
-	if fi, err := os.Stat(m.statePath); err == nil && !fi.ModTime().Equal(m.fileMod) {
-		m.fileMod = fi.ModTime()
-		if st, err := loadStateFile(m.statePath); err == nil {
-			oldRoom := m.room
-			m.applyFile(st)
-			m.selected = m.findPreset(m.hue, m.sat, m.light)
-			if m.room != oldRoom {
-				m.reading = true
-				cmds = append(cmds, m.readCmd(true))
-			}
-		}
-	}
-	if m.tick%5 == 0 {
-		// Colour too every half minute, so changes made elsewhere show.
-		cmds = append(cmds, m.readCmd(m.tick%30 == 0))
-	}
-	return m, tea.Batch(cmds...)
+	m.clampCursor()
 }
 
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1292,13 +448,13 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.roomIndex--
 			}
 		case "down":
-			if m.roomIndex < len(m.rooms)-1 {
+			if m.roomIndex < len(m.st.Rooms)-1 {
 				m.roomIndex++
 			}
 		case "enter", " ":
 			m.roomOpen = false
-			if m.roomIndex >= 0 && m.roomIndex < len(m.rooms) {
-				return m, m.setRoom(m.rooms[m.roomIndex])
+			if m.roomIndex >= 0 && m.roomIndex < len(m.st.Rooms) {
+				m.setRoom(m.st.Rooms[m.roomIndex])
 			}
 		case "ctrl+c":
 			return m, m.quit()
@@ -1315,10 +471,12 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.quit()
 	case "ctrl+z":
 		m.cancelKeyAssign()
-		return m, m.undo()
+		m.send(Command{Cmd: cmdUndo})
+		return m, nil
 	case "ctrl+y":
 		m.cancelKeyAssign()
-		return m, m.redo()
+		m.send(Command{Cmd: cmdRedo})
+		return m, nil
 	}
 	if m.awaitingKey {
 		// Whatever follows the dot ends the wait; only a plain printable
@@ -1352,9 +510,6 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.moveCursor(dx, dy, shift)
-		if m.cursorSection == secSlider && dx != 0 {
-			return m, m.settleCmd()
-		}
 		return m, nil
 	case "enter", " ":
 		m.activateCursor()
@@ -1376,16 +531,20 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) statusLine() string {
 	switch {
-	case m.bridgeErr != "":
-		return m.bridgeErr
+	case m.quitting:
+		return "sending…"
+	case m.note != "":
+		return m.note
+	case m.st.Bridge != bridgeOK && m.st.Bridge != bridgeUnpaired:
+		return m.st.Bridge
 	case m.awaitingKey:
 		return "Press a key for the preset (. clears)"
-	case m.status != "":
-		return m.status
-	case m.unreachable:
+	case m.st.Status != "":
+		return m.st.Status
+	case m.st.Unreachable:
 		return "Hue bridge unreachable"
-	case m.reading:
+	case m.st.Reading:
 		return "Reading the room…"
 	}
-	return fmt.Sprintf("%s · %d%%", strings.ToUpper(hexOf(hslToRGB(m.hue, m.sat, m.light))), m.brightness)
+	return fmt.Sprintf("%s · %d%%", strings.ToUpper(hexOf(hslToRGB(m.st.Hue, m.st.Sat, m.st.Light))), m.st.Brightness)
 }

@@ -190,7 +190,7 @@ func (m Model) onSetupMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// finishSetup stores the key and starts the picker proper.
+// finishSetup stores the key and has the state machine open the bridge with it.
 func (m Model) finishSetup(key string) (tea.Model, tea.Cmd) {
 	s := m.setup
 	path, err := saveOpenHueConfig(s.ip, key)
@@ -199,16 +199,15 @@ func (m Model) finishSetup(key string) (tea.Model, tea.Cmd) {
 		s.message = "Paired, but could not save the configuration: " + err.Error()
 		return m, nil
 	}
-	b, err := newBridge()
-	if err != nil {
+	if _, err := newBridge(); err != nil {
 		s.phase = setupEnterIP
 		s.message = "Saved " + path + " but could not open the bridge: " + err.Error()
 		return m, nil
 	}
-	m.bridge, m.setup = b, nil
-	m.bridgeErr, m.unreachable, m.reading = "", false, true
-	m.status = "Paired; configuration saved in " + path
-	return m, tea.Batch(m.readCmd(true), m.roomsCmd())
+	m.setup = nil
+	m.note = "Paired; configuration saved in " + path
+	m.send(Command{Cmd: cmdReconnect})
+	return m, nil
 }
 
 func (m Model) onSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
